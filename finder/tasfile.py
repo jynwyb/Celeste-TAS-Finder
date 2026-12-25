@@ -111,6 +111,10 @@ def flatten(path, start=1, end=None, stack=()):
 
 def _menu_fix(lines, start):
     """保存退出之前用“摇杆朝下加跳”选菜单的那一帧，模拟器认不出来，拆成两帧。起始行以前的不动，行号不变。"""
+    from paths import NATIVE
+    # The Everest adapter executes the real simultaneous jump + downward stick.
+    if NATIVE:
+        return lines
     out = lines[: start - 1]
     for n in range(start - 1, len(lines)):
         if MENU.match(lines[n]):

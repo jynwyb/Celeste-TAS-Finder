@@ -11,6 +11,7 @@ import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _S = os.path.abspath(os.environ.get('CELESTE_SIM', os.path.join(ROOT, 'sim')))
 SIM = os.environ.get('CELESTE_SIM_EXE', os.path.join(_S, 'dist', 'celeste-sim'))  # 模拟器程序
+NATIVE = os.path.realpath(SIM) == os.path.realpath(os.path.join(ROOT, 'native', 'cli.py'))
 MAPS = os.environ.get('CELESTE_SIM_MAPS', os.path.join(_S, 'maps'))  # 地图
 STARTS = os.environ.get('CELESTE_SIM_STARTS', os.path.join(_S, 'starts'))  # 起点快照
 DATA = os.environ.get(

@@ -7,6 +7,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fin
 import decals
 import tasfile
 from core import CH, TOL, Sim, req, expand
-from paths import CHAPTERS, DATA, MAPS, SIM
+from paths import CHAPTERS, DATA, MAPS, NATIVE, SIM
 
 
 def main():
@@ -34,6 +35,13 @@ def main():
         name = os.path.basename(c['tas'])
         try:
             flat = tasfile.flatten(os.path.join(z.repo, name))
+            if NATIVE:
+                with open(c['start'], encoding='utf-8') as f:
+                    start = json.load(f)
+                sha = hashlib.sha256(('\n'.join(flat) + '\n').encode()).hexdigest()
+                if (start.get('source') != sha or start.get('line') != int(c['line'])
+                        or start.get('chapter') != ch):
+                    raise ValueError(f'起点和稿子不匹配，请重新运行 {SIM} starts {z.repo} --only {ch}')
             with open(c['tas'], 'w', encoding='utf-8') as f:
                 f.write('\n'.join(flat) + '\n')
             keys = tasfile.convert(c['tas'], int(c['line']), 'Precise' if ch == '6A' else 'Ignore')
@@ -53,10 +61,33 @@ def main():
             json.dump(
                 decals.add(json.loads(r.stdout), decals.bin_path(MAPS, c['sid'], c['side'])), f, ensure_ascii=False
             )
-        with Sim(c['start']) as s:
-            y = s.ask(dict(req(expand(keys), ch), stop_on_death=ch not in TOL, rows='last'))
+        query = req(expand(keys), ch, rows='last')
+        if NATIVE:
+            query.update(finish=True, stop_on_death=True)
+        try:
+            with Sim(c['start']) as s:
+                y = s.ask(query)
+        except (RuntimeError, OSError) as e:
+            print(f'{ch:4} 回放失败，{e}', flush=True)
+            bad += 1
+            continue
+        if y.get('ok') is False:
+            print(f"{ch:4} 回放失败，{y.get('error')}", flush=True)
+            bad += 1
+            continue
         dead = sum(e[1] == 'death' for e in y.get('events') or [])
         ok = not dead and y.get('stop') in ('cutscene', 'unsupported', 'save_quit')
+        if NATIVE:
+            expected = {m[1].lower(): int(m[3]) for line in tasfile.read_lines(os.path.join(z.repo, name))
+                        if (m := tasfile.TIME.fullmatch(line.strip()))}
+            actual = {k.lower(): y.get(k, -1) / 170000 for k in ('chapterTime', 'fileTime')}
+            ok = (not dead and y.get('terminal') and y.get('count') == len(expand(keys))
+                  and all(actual[k] == value for k, value in expected.items()))
+            print(f"{ch:4} {'好了' if ok else '不对'}，章节 {actual['chaptertime']:g} 帧，"
+                  f"文件 {actual['filetime']:g} 帧，停在 {y.get('room')}，死 {dead} 次"
+                  + ('' if ok else f"，预期 {expected}，停止原因 {y.get('stop')}"), flush=True)
+            bad += int(not ok)
+            continue
         bad += not ok
         print(
             f"{ch:4} {'好了' if ok else '不对'}：{round((y.get('time') or 0) / 170000)} 帧，停在 {y.get('room')} 的 {y.get('detail')}，死 {dead} 次",

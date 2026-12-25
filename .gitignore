@@ -11,3 +11,6 @@ __pycache__/
 *.state
 *.tas
 !/bench/**/*.tas
+
+/native/bridge/bin/
+/native/bridge/obj/

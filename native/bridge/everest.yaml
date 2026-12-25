@@ -1,0 +1,10 @@
+- Name: FinderBridge
+  Version: 0.1.0
+  DLL: FinderBridge.dll
+  Dependencies:
+    - Name: Everest
+      Version: 1.6696.0
+    - Name: CelesteTAS
+      Version: 3.47.1
+    - Name: SpeedrunTool
+      Version: 3.29.7

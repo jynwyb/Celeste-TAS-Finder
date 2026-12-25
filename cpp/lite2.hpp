@@ -646,6 +646,10 @@ struct World {
         bt = my;
         br = mx + mw;
         bb = my + mh;
+        // The map keeps 23 tile rows, while Level uses a 180 px high play
+        // area for a single screen. Keep the tile grid and neighbours intact.
+        if (auto flag = M.get("disableDownTransition"))
+            exitD = !(flag->t == JV::BOOL ? flag->b : flag->n != 0);
         for (auto &r : d["rooms"].a)
             if (&r != me)
                 rms.push_back({(float)num(r, "x", 0), (float)num(r, "y", 0), (float)num(r, "width", 0),
@@ -1062,6 +1066,7 @@ struct World {
             }
     }
     std::vector<R> rms;
+    float playBottom() const { return bb - bt == 184 ? bb - 4 : bb; }
     bool can(float x, float y) const {
         for (auto &r : rms)
             if (x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h)
@@ -6103,7 +6108,8 @@ struct LSim {
     // 出房（Level.EnforceBounds）：旁边真有房间才换房。没有的话，上面能多飞 24 像素，下面掉过 4 像素才死
     void bounds(S &s) const {
         float cx = s.x, cy = s.y - ph(s) / 2.f;
-        bool in = s.y - ph(s) >= W.bt && s.y < W.bb;
+        const float bottom = W.playBottom();
+        bool in = s.y - ph(s) >= W.bt && s.y < bottom;
         const World::CM *c = nullptr;
         if (!W.cam.empty()) {
             c = &W.cam[std::min<size_t>(std::max(brow(s) + s.bsP, 0), W.cam.size() - 1)];
@@ -6144,10 +6150,10 @@ struct LSim {
                 s.vy = 0;
             }
         }
-        if (s.y > W.bb && W.exitD && W.can(s.x, s.y - ph(s) / 2.f + 12)) {
+        if (s.y > bottom && W.exitD && W.can(s.x, s.y - ph(s) / 2.f + 12)) {
             if (!sol(s, s.x, s.y + 4))
                 s.exit = 4;
-        } else if (s.y - ph(s) > W.bb + 4)
+        } else if (s.y - ph(s) > bottom + 4)
             die(s);
     }
     // ---- Theo

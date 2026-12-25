@@ -1,0 +1,367 @@
+#pragma once
+#include "route_score.hpp"
+#include <cstdio>
+#include <cstdint>
+#include <cmath>
+#include <cassert>
+
+namespace route {
+using beam2::Beam;
+using beam2::Act;
+using beam2::Cfg;
+using beam2::Result;
+using lite::LSim;
+
+// All three planners call the backend's own apply(), including freeze and
+// pause semantics. A budget ending halfway through a dash discards the edge.
+struct Exhausted {};
+struct Counter {
+    const LSim &model;
+    const World &W;
+    mutable uint64_t calls;
+    uint64_t limit;
+    void step(S &s, const lite::In &in) const {
+        if (calls == limit)
+            throw Exhausted{};
+        ++calls;
+        model.step(s, in);
+    }
+};
+
+struct Entry {
+    uint64_t cell, serial;
+    uint32_t slot, rec;
+    int depth, time;
+    float align, h, extra, priority;
+    bool fromOpen;
+};
+inline bool lessPriority(const Entry &a, const Entry &b) {
+    return a.priority < b.priority || (a.priority == b.priority && a.serial < b.serial);
+}
+inline bool after(const Entry &a, const Entry &b) {
+    return lessPriority(b, a);
+}
+
+// A live path has a single owner. Pinned join records never get reused.
+struct Lineage {
+    enum : uint8_t { viaOpen = 1, backToBeam = 2 };
+    std::vector<uint8_t> flags;
+    void link(uint32_t id, uint32_t parent, bool astar) {
+        if (flags.size() <= id)
+            flags.resize(size_t(id) + 1);
+        flags[id] = flags[parent] | (astar ? viaOpen : 0);
+    }
+    template <class Joins>
+    void report(int window, const Joins &joins, int emitted) const {
+        int counts[3] = {};
+        auto source = [&](int i) {
+            uint8_t bits = flags[joins[i].rec];
+            return (bits & backToBeam) ? 2 : (bits & viaOpen) ? 1 : 0;
+        };
+        for (int i = 0; i < emitted; i++)
+            counts[source(i)]++;
+        fprintf(stderr, "[lineage] {\"window\":%d,\"first_join\":%d,\"beam\":%d,\"open\":%d,\"returned\":%d}\n", window,
+                emitted ? source(0) : -1, counts[0], counts[1], counts[2]);
+    }
+};
+
+struct Visits {
+    uint64_t tag = 0;
+    unsigned n = 0;
+};
+
+// This is a bounded best-first queue, not an admissible shortest path proof.
+// State pool and path ownership are shared with the ordinary Finder output.
+template <class Read>
+void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c, const std::vector<Node> &reference,
+         int lead, int target, Read F, int window, const uint64_t &continuationSteps, Lineage &lineage) {
+    const int mode = int(F("planner", 3));
+    const bool useBeam = mode != 2, useOpen = mode != 1;
+    const double share = useOpen ? (useBeam ? std::clamp(F("openShare", .27), .01, .95) : 1.) : 0.;
+    const float base = float(std::clamp(F("weight", 1.65), .1, 12.));
+    const bool anneal = F("anneal", 1) != 0;
+    const bool feedBack = F("feedBack", 1) != 0;
+    const size_t memory = size_t(F("frontierMiB", 192) * 1048576.);
+    Guide guide(W, reference, lead, useOpen ? std::clamp(F("terrain", .68), 0., 1.) : 0., F("seed", 0));
+    Beam &b = R.B;
+    b.init(64);
+    const size_t slots = std::max<size_t>(512, memory * 3 / 4 / (b.st + sizeof(Entry) + 64));
+    const size_t maxWidth = std::max<size_t>(1, std::min<size_t>(c.width, slots / 20));
+    const size_t poolLimit = slots / 3, openLimit = slots / 2;
+    size_t hashSize = 4096;
+    while (hashSize * 16 < memory / 10)
+        hashSize *= 2;
+    std::vector<uint64_t> seen(hashSize);
+    std::vector<Visits> visits(useOpen ? hashSize / 4 : 1);
+    b.mem.make((slots + roots.size() + 8) * b.st + sizeof(Node));
+    b.bk.roots(roots.size());
+    lineage.flags.assign(roots.size(), 0);
+    auto put = [&](uint32_t k, const Node &n) {
+        b.ly.pack(b.at(k), &n);
+    };
+    auto drop = [&](const Entry &e) {
+        b.bk.rel(e.rec);
+        b.fre.push_back(e.slot);
+    };
+
+    uint64_t serial = 0, duplicates = 0, beamCalls = 0, openCalls = 0, beamExpanded = 0, openExpanded = 0, handoff = 0,
+             recovered = 0, reweighted = 0, evicted = 0, first = 0, actions = 0;
+    size_t peakOpen = 0, peakWave = 0;
+    int depth = 0, stage = 0;
+    bool stopped = false;
+    float weight = base;
+    LSim model(W);
+    Counter physics{model, W, 0, uint64_t(F("steps", 2000000))};
+    const bool wind = beam2::windy(W);
+    std::vector<Entry> wave, next, open, batch;
+    std::vector<Act> keys;
+    auto scoreOpen = [&](Entry &e) {
+        e.priority = e.time + weight * e.h + e.extra;
+    };
+    auto updateWeight = [&] {
+        int phase = physics.calls * 3 / physics.limit;
+        if (!useOpen || !anneal || stage == phase || phase > 2)
+            return;
+        stage = phase;
+        weight = base * (stage == 1 ? 1.55f : .72f);
+        for (auto &v : open)
+            scoreOpen(v);
+        std::make_heap(open.begin(), open.end(), after);
+        ++reweighted;
+    };
+    auto enqueue = [&](Entry e) {
+        if (!useOpen) {
+            drop(e);
+            return;
+        }
+        if (!e.fromOpen)
+            ++handoff;
+        auto &v = visits[e.cell & (visits.size() - 1)];
+        if (v.tag != e.cell)
+            v = {e.cell, 0};
+        e.extra = std::min(12.f, .35f * std::sqrt(float(v.n++)));
+        scoreOpen(e);
+        open.push_back(e);
+        std::push_heap(open.begin(), open.end(), after);
+        peakOpen = std::max(peakOpen, open.size());
+        if (open.size() >= openLimit) {
+            size_t keep = openLimit * 2 / 3;
+            std::nth_element(open.begin(), open.begin() + keep, open.end(), lessPriority);
+            for (size_t i = keep; i < open.size(); i++)
+                drop(open[i]);
+            evicted += open.size() - keep;
+            open.resize(keep);
+            std::make_heap(open.begin(), open.end(), after);
+        }
+    };
+    // A rank penalty gives a new velocity, resource or contact mode a chance
+    // without throwing away all but one subpixel variation of a good state.
+    auto select = [&](size_t width) {
+        if (next.size() <= width)
+            return;
+        std::sort(next.begin(), next.end(), [](const Entry &a, const Entry &b) {
+            if (a.cell != b.cell)
+                return a.cell < b.cell;
+            return a.align < b.align || (a.align == b.align && a.serial < b.serial);
+        });
+        size_t rank = 0;
+        for (size_t j = 0; j < next.size(); j++) {
+            rank = (j && next[j - 1].cell == next[j].cell) ? rank + 1 : 0;
+            next[j].priority = next[j].align + std::min(32.f, .68f * std::sqrt(float(rank)) + .08f * rank);
+        }
+        std::nth_element(next.begin(), next.begin() + width, next.end(), lessPriority);
+        for (size_t j = width; j < next.size(); j++)
+            enqueue(next[j]);
+        next.resize(width);
+    };
+    auto observe = [&](const std::vector<Entry> &list) {
+        if (list.empty() || stopped)
+            return;
+        int deepest = 0;
+        for (auto &e : list) {
+            if (!e.depth)
+                continue;
+            deepest = std::max(deepest, e.depth);
+            b.sl.push_back(e.slot);
+            b.rc.push_back(e.rec);
+        }
+        if (b.empty())
+            return;
+        if (c.see)
+            for (uint32_t j = 0; j < b.size(); j++)
+                c.see(j, b[j]);
+        if (c.hook)
+            c.hook(deepest - 1, b);
+        if (b.empty())
+            stopped = true;
+        b.clear();
+    };
+    auto makeEntry = [&](const Node &n, uint32_t rec, int d, bool astar) {
+        Estimate r = guide(n);
+        auto k = b.get();
+        put(k, n);
+        depth = std::max(depth, d);
+        return Entry{r.cell, ++serial, k, rec, d, n.s.igt, r.align, r.remaining, 0, 0, astar};
+    };
+
+    // Lay copies entire cache lines, including tail padding. Roots in a
+    // std::vector cannot be passed directly to pack() on AVX builds.
+    beam2::Big scratch;
+    Node *storage = Beam::mkN(scratch, 3);
+    auto node = [&](int i) -> Node & {
+        return *reinterpret_cast<Node *>(reinterpret_cast<char *>(storage) + i * Beam::full());
+    };
+    Node &parent = node(0), &child = node(1), &moved = node(2);
+    auto expand = [&](const Entry &p, bool astar, int joining) {
+        if (p.time >= target || p.depth >= c.T || stopped || physics.calls >= physics.limit)
+            return;
+        (astar ? openExpanded : beamExpanded)++;
+        b.ly.open(&parent, b.at(p.slot));
+        if (W.skS || !W.dts.empty())
+            model.setDT(parent.s);
+        model.look(parent.s);
+        if (beam2::paused(W, parent.s))
+            keys.assign(1, beam2::mk(0, 0, 0, 0));
+        else {
+            const Node *src = &parent;
+            if (wind || parent.s.chs) {
+                b.ly.copy(&moved, &parent);
+                beam2::preMove(model, moved.s);
+                src = &moved;
+            }
+            beam2::gen(model, *src, keys, c.op);
+            beam2::genMore(model, *src, keys, c.op);
+        }
+        const uint64_t before = physics.calls;
+        for (auto act : keys) {
+            if (physics.calls == physics.limit)
+                break;
+            if (c.filt && !c.filt(parent, act))
+                continue;
+            b.ly.copy(&child, &parent);
+            try {
+                beam2::apply(physics, child, act);
+            } catch (const Exhausted &) {
+                break;
+            }
+            actions++;
+            if (child.s.dead || child.s.igt > target)
+                continue;
+            if (child.s.exit) {
+                beam2::fixExit(child.s);
+                if (c.goal && c.goal(child) > 0 && int(R.goals.size()) < c.maxGoals) {
+                    if (!first)
+                        first = physics.calls;
+                    R.goals.push_back({p.depth, b.bk.pin(p.rec), act, R.keep(child)});
+                }
+                continue;
+            }
+            // The clock matters for moving entities. Overwriting a colliding
+            // slot can cause a re-expansion, never a hash-index-only rejection.
+            uint64_t sig = mix(beam2::exact(child), uint32_t(child.s.igt));
+            auto &old = seen[sig & (hashSize - 1)];
+            if (old == sig && sig) {
+                duplicates++;
+                continue;
+            }
+            old = sig;
+            auto e = makeEntry(child, b.bk.mk(p.rec, act), p.depth + 1, astar);
+            lineage.link(e.rec, p.rec, astar);
+            if (!astar || (feedBack && e.depth == joining)) {
+                next.push_back(e);
+                if (next.size() >= poolLimit)
+                    select(maxWidth * 2);
+            } else
+                enqueue(e);
+        }
+        (astar ? openCalls : beamCalls) += physics.calls - before;
+    };
+    auto bestFirst = [&](uint64_t until, int joining) {
+        while (!open.empty() && !stopped && physics.calls < until && physics.calls < physics.limit) {
+            updateWeight();
+            batch.clear();
+            const size_t count = std::min<size_t>(24, open.size());
+            for (size_t i = 0; i < count; i++) {
+                std::pop_heap(open.begin(), open.end(), after);
+                batch.push_back(open.back());
+                open.pop_back();
+            }
+            observe(batch);
+            for (auto &e : batch) {
+                expand(e, true, joining);
+                drop(e);
+            }
+        }
+    };
+    for (size_t i = 0; i < roots.size(); i++) {
+        parent = roots[i];
+        Entry e = makeEntry(parent, uint32_t(i), 0, !useBeam);
+        if (useBeam)
+            wave.push_back(e);
+        else
+            enqueue(e);
+    }
+    double work = 12.;
+    while (!wave.empty() && !stopped && physics.calls < physics.limit) {
+        peakWave = std::max(peakWave, wave.size());
+        int level = wave.front().depth + 1;
+        uint64_t calls = beamCalls, expanded = beamExpanded;
+        for (auto &e : wave) {
+            expand(e, false, level);
+            drop(e);
+        }
+        wave.clear();
+        if (beamExpanded > expanded) {
+            double cost = double(beamCalls - calls) / (beamExpanded - expanded);
+            work = .62 * work + .38 * std::clamp(cost, 1., 90.);
+        }
+        if (useOpen && level < c.T) {
+            uint64_t cap = std::min<double>(physics.limit, beamCalls / (1. - share));
+            bestFirst(cap, level);
+        }
+        double remain = std::max(0., physics.limit * (1. - share) - beamCalls);
+        size_t width = size_t(remain / (std::max(1, c.T - level) * work));
+        select(std::min(maxWidth, std::max<size_t>(8, width)));
+        for (auto &e : next)
+            if (e.fromOpen) {
+                ++recovered;
+                lineage.flags[e.rec] |= Lineage::backToBeam;
+            }
+        observe(next);
+        wave.swap(next);
+    }
+    for (auto &e : wave)
+        drop(e);
+    if (useOpen)
+        bestFirst(physics.limit, -1);
+    // A cap can land on the final edge of an otherwise successful rejoin.
+    // Observe the best unexpanded candidates without simulating new edges.
+    if (!stopped && !open.empty()) {
+        batch.clear();
+        while (!open.empty() && batch.size() < 256) {
+            std::pop_heap(open.begin(), open.end(), after);
+            batch.push_back(open.back());
+            open.pop_back();
+        }
+        observe(batch);
+        for (auto &e : batch)
+            drop(e);
+    }
+    for (auto &e : open)
+        drop(e);
+    assert(beamCalls + openCalls == physics.calls);
+    fprintf(stderr,
+            "[route] {\"window\":%d,\"planner\":%d,\"steps\":%llu,\"limit\":%llu,"
+            "\"beam_steps\":%llu,\"open_steps\":%llu,\"tail_steps\":%llu,\"actions\":%llu,"
+            "\"beam_expanded\":%llu,\"open_expanded\":%llu,\"duplicates\":%llu,"
+            "\"beam_to_open\":%llu,\"open_to_beam\":%llu,\"reweights\":%llu,\"evicted\":%llu,"
+            "\"peak_wave\":%zu,\"peak_open\":%zu,\"peak_slots\":%zu,\"slot_bytes\":%zu,"
+            "\"depth\":%d,\"goals\":%zu,\"first_exit\":%llu,\"timeout\":%s}\n",
+            window, mode, (unsigned long long)physics.calls, (unsigned long long)physics.limit,
+            (unsigned long long)beamCalls, (unsigned long long)openCalls, (unsigned long long)continuationSteps,
+            (unsigned long long)actions, (unsigned long long)beamExpanded, (unsigned long long)openExpanded,
+            (unsigned long long)duplicates, (unsigned long long)handoff, (unsigned long long)recovered,
+            (unsigned long long)reweighted, (unsigned long long)evicted, peakWave, peakOpen, b.nx, b.st, depth,
+            R.goals.size(), (unsigned long long)first, stopped ? "true" : "false");
+}
+}  // namespace route

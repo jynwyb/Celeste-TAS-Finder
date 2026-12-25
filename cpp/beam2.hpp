@@ -43,7 +43,7 @@ inline In dec(Act a, bool pj) {
 inline bool paused(const World &W, const S &s) {
     return !W.pz.empty() && s.freeze <= 0 && s.igt + 1 >= 0 && s.igt + 1 < (int)W.pz.size() && W.pz[s.igt + 1];
 }
-inline void apply(const LSim &m, Node &n, Act a) {
+template<class Physics> inline void apply(const Physics &m, Node &n, Act a) {
     if (paused(m.W, n.s)) {
         m.step(n.s, In());
         n.pj = false;

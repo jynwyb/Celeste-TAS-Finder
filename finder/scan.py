@@ -10,6 +10,7 @@ from clk import runsec
 from push import *
 from local import *
 import ext
+import planners
 
 FALSE0 = {'2A', '5Ba', '5Bb', '7Ba', '7A'}  # 这几段起点前垫过等待帧，第一间的“省帧”是假的
 SKIP = {}  # 平时不搜的房间，写成 {章: {房间}}
@@ -98,6 +99,8 @@ def scan_room(a):
                 lo, hi = map(int, z.igt.split('-'))
                 starts = [x for x in starts if lo <= (Tm[x - 1] if x else 0) / T <= hi]
                 PLe = [e]
+            if getattr(z, 'at', None):
+                starts = [i for i in sorted(set(map(int, z.at.split(',')))) if e <= i < ih]
             starts = [x for x in starts if z.lo <= x < z.hi]
             E2 = {x: ext.pushfrom(F, Tm, e, x) for x in starts}
             more = {e} | set(E2.values())
@@ -228,6 +231,7 @@ def scan_room(a):
                 **({'wne': ext.wnd(X, max(0, e - 1))} if ext.wnd(X, max(0, e - 1)) else {}),
             )
             J.update({k: float(v) for k, v in (q.split('=') for q in (z.x or '').split(',') if q)})
+            planners.configure(J, z)
             if os.environ.get('TRACE'):  # 追踪一条已知解在束里的去向
                 th = json.load(open(os.environ['TRACE']))
                 q9 = [w for w in WN if w['a'] == th['win']]
@@ -237,15 +241,20 @@ def scan_room(a):
             if os.environ.get('DUMPJ'):  # 只导出任务，不搜（修补用）
                 import shutil
 
-                dj = os.environ['DUMPJ']
+                dj = os.path.abspath(os.environ['DUMPJ'])
+                if getattr(z, 'multi_dump', False):
+                    dj = os.path.join(dj, f'{ch}-{j}')
                 os.makedirs(dj, exist_ok=True)
                 [shutil.copy(f'{tmp}/{q}', f'{dj}/{q}') for q in os.listdir(tmp) if '.trk' in q]
                 open(f'{dj}/j.json', 'w').write(json.dumps(J).replace(tmp, dj))
                 json.dump({str(k9): v9 for k9, v9 in info.items()}, open(f'{dj}/info.json', 'w'))
                 SR.close()
-                return j, out, 0
+                return j, [dict(exported=dj, win=len(J['wins']))], round(runsec() - t0, 1)
             json.dump(J, open(f'{tmp}/j.json', 'w'))
             r = subprocess.run([FP, f'{tmp}/j.json', f'{tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
+            if r.returncode > 0:
+                raise RuntimeError(f'fp 退出码 {r.returncode} {r.stderr[-180:]}')
+            stats = planners.metrics(r.stderr)
             Q = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
             os.environ.get('TRACE') and print(r.stderr if os.environ.get('TRACEALL') else r.stderr[-9000:])
             er = [l for l in (r.stderr or '').splitlines() if '模型不合' in l]
@@ -262,6 +271,11 @@ def scan_room(a):
                     if r1.returncode < 0:
                         bad9.append(info[k9][4])
                         continue
+                    retry = planners.metrics(r1.stderr)
+                    if 0 in retry:
+                        stats[k9] = dict(retry[0], window=k9)
+                        if 'lineage' in stats[k9]:
+                            stats[k9]['lineage']['window'] = k9
                     Q += [dict(json.loads(l), w=k9) for l in r1.stdout.splitlines() if l.startswith('{')]
                     ol += [
                         json.dumps(dict(json.loads(l), w=k9), ensure_ascii=False)
@@ -275,6 +289,8 @@ def scan_room(a):
                     dict(ch=ch, j=j, room=name, 崩=bad9, 补跑=len(mis), **({'没搜成': len(bad9)} if bad9 else {}))
                 )
             for q in Q:
+                if 'err' not in q:
+                    planners.checked(stats.get(q['w'], {}), J, q['w'])
                 a, N, ex, idx, ig = info[q['w']]
                 w = dict(ch=ch, j=j, room=name, a=a, igt=ig, N=N, ex=ex)
                 w.update({k2: q[k2] for k2 in ('err', 'good', 'merge', 'moff', 'goals', 'best', 'sec') if k2 in q})
@@ -420,6 +436,8 @@ def scan_room(a):
                     if 'igt' in w
                 ],
             )
+            if stats:
+                res['search'] = [dict(stats[i], a=info[i][0]) for i in sorted(stats)]
             out.append(res)
             save(tag, res)
             SR.close()
@@ -442,6 +460,7 @@ def parser():
     p.add_argument('ch')
     p.add_argument('--rooms')
     p.add_argument('--stride', type=int, default=3)
+    p.add_argument('--at', help='只从指定的按键下标开窗，多个下标用逗号隔开')
     p.add_argument('--hor', type=int, default=54)
     p.add_argument('--width', type=int, default=8000)
     p.add_argument('--M', type=int, default=10)
@@ -466,16 +485,18 @@ def parser():
     p.add_argument('--x')  # 额外参数 名=数,…
     p.add_argument('--lo', type=int, default=0)
     p.add_argument('--hi', type=int, default=1 << 30)  # 只许改 [lo, hi) 这一段（稿子里第几帧）
+    planners.add_options(p)
     return p
 
 
 def main():
-    z = parser().parse_args()
+    z = planners.parse_args(parser())
     st = CH[z.ch]['start']
     plan = os.path.abspath(z.plan) if z.plan else f'{DATA}/{z.ch}.json'
     H = expand(json.load(open(plan))['inputs'])
     tol = z.ch in TOL
     os.makedirs(f'{PO}/scan', exist_ok=True)
+    os.makedirs(f'{PO}/hits', exist_ok=True)
     with Sim(st) as s:
         rh = s.ask(dict(req(H, z.ch), stop_on_death=not tol))
     mh = rooms(rh)
@@ -488,9 +509,13 @@ def main():
             if j <= len(mh)
         ]
     J = [j for j in J if (mh[j - 1][1] if j else None) not in SKIP.get(z.ch, set())]
+    z.multi_dump = len(J) > 1
     tot = collections.Counter()
     with ProcessPoolExecutor(int(os.environ.get('JOB_THREADS', 1))) as ex:
         for j, o, sec in ex.map(scan_room, [(z.ch, st, H, j, tol, plan, z) for j in J]):
+            if o and 'exported' in o[0]:
+                print(z.ch, j, '导出', o[0]['win'], '个窗口到', o[0]['exported'], flush=True)
+                continue
             s = next((w for w in o if w.get('sum')), None)
             bd = [w['bad'] for w in o if 'bad' in w]
             if not s:

@@ -12,6 +12,7 @@ from scan import FP, FALSE0, SKIP
 from local import *
 import ext, shutil
 import random
+import planners
 
 
 def ft(z):
@@ -174,6 +175,7 @@ class Chain(Relay):
             for q9 in (z.x or '').split(','):  # 另加的搜索参数
                 if q9:
                     J[q9.split('=')[0]] = float(q9.split('=')[1])
+            planners.configure(J, z)
             if z.wave and j == j0 and ex:
                 J.update(mode=3, W=z.wave, gl=1, sec=z.sec * 4, slack=z.slack)
                 lv['wave'] = 1  # 整间铺开搜，不跟原稿的路线
@@ -192,7 +194,9 @@ class Chain(Relay):
                 J['roots'] = f'{s.tmp}/r.jsonl'
             json.dump(J, open(f'{s.tmp}/j.json', 'w'))
             if os.environ.get('DUMPC'):  # 只导出任务（查问题用）
-                dj = os.environ['DUMPC']
+                dj = os.path.abspath(os.environ['DUMPC'])
+                if getattr(z, 'multi_dump', False):
+                    dj = os.path.join(dj, f'{s.ch}-{j0}-{j1}')
                 os.makedirs(dj, exist_ok=True)
                 [
                     shutil.copy(f'{s.tmp}/{q9}', f'{dj}/{q9}')
@@ -211,6 +215,9 @@ class Chain(Relay):
                     shutil.copy(f'{s.tmp}/j.json', os.environ['KEEPJ'])
                     shutil.copy(f'{s.tmp}/r.jsonl', os.environ['KEEPJ'] + '.r')
                 continue
+            metrics = planners.checked(planners.metrics(r.stderr).get(0, {}), J, 0)
+            if metrics:
+                lv['search'] = metrics
             q = json.loads(r.stdout.strip().splitlines()[-1])
             lv.update(
                 N=Nn,
@@ -536,7 +543,8 @@ def main():
     p.add_argument(
         '--frm', type=int, default=0
     )  # 起头那间从出房前这么多帧起搜（0：从进房起，太长的从出房前 long 帧起）
-    z = p.parse_args()
+    planners.add_options(p)
+    z = planners.parse_args(p)
     z.lead = 1
     z.keep = 500
     st = CH[z.ch]['start']
@@ -544,7 +552,9 @@ def main():
     H = expand(json.load(open(plan))['inputs'])
     tol = z.ch in TOL
     os.makedirs(f'{PO}/chain', exist_ok=True)
+    os.makedirs(f'{PO}/hits', exist_ok=True)
     S = [tuple(int(v) for v in (x.split('-') if '-' in x else (x, x))) for x in z.segs.split(',')]
+    z.multi_dump = len(S) > 1
     with ProcessPoolExecutor(int(os.environ.get('JOB_THREADS', 1))) as ex:
         g9 = 0
         for o in ex.map(wchain, [(z.ch, st, H, g, tol, plan, z) for g in S]):

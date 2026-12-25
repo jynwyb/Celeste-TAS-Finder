@@ -11,6 +11,7 @@ import sys, os, argparse, time, json, glob, signal, subprocess, hashlib, itertoo
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from clk import runsec
+import planners
 
 TBEG = runsec()
 
@@ -34,7 +35,8 @@ def cli():
     p.add_argument('--no-climb', action='store_true')
     p.add_argument('--id', default='')
     p.add_argument('--数', '--count', dest='dry', action='store_true')
-    return p.parse_args()  # --数：只数还要做多少个任务，不搜
+    planners.add_options(p)
+    return planners.parse_args(p)  # --数：只数还要做多少个任务，不搜
 
 
 ZZ = cli()
@@ -44,6 +46,7 @@ for d in ('hits', 'scan', 'local', 'chain'):
     os.makedirs(f'{ODIR}/work/{d}', exist_ok=True)
 import scan
 import tasfile
+from paths import NATIVE
 from scan import *
 from concurrent.futures import wait, FIRST_COMPLETED
 
@@ -292,10 +295,14 @@ def tryone(a):
     st, ch, tol, fr = a
     if 's' not in _S:
         _S['s'] = Sim(st)
-    y = play(_S['s'], fr, ch, tol, rows='last')
-    f0 = y['frames'][-1][0] - y['count'] + 1 if y.get('frames') else 0
+    # The bridge numbers events from one even with rows='last'. A full
+    # frame dump for every combination can be several MB per RPC.
+    y = play(_S['s'], fr, ch, tol, **({'rows': 'last'} if NATIVE else {}))
+    if NATIVE and not y.get('ok'):
+        raise RuntimeError(y.get('error', 'Original game did not return a replay'))
+    f0 = 1 if NATIVE else y['frames'][0][0] if y.get('frames') else 0
     d = [v[0] - f0 for v in y.get('events') or [] if v[1] == 'death']
-    return y.get('stop'), y.get('detail'), len(d), d[-1] if d else None, y.get('time') or 0, y.get('count') or 0
+    return y.get('stop'), y.get('detail'), len(d), d[-1] if d else None, y.get('time') or 0, y['count'] if NATIVE else len(y.get('frames') or [])
 
 
 def combine(ex, ch, st, tol, H, G, base, tend):
@@ -320,7 +327,11 @@ def combine(ex, ch, st, tol, H, G, base, tend):
                     continue
                 C.append(s['q'] + [o])
         F = [build(q) for q in C]
-        R = list(ex.map(tryone, [(st, ch, tol, f) for f in F]))
+        # Original game re-entries and scripted deaths have distinct
+        # events. With zero deaths in the reference, the first real death
+        # invalidates this branch until an earlier patch can repair it.
+        allow_death = tol and (not NATIVE or base['deaths'] > 0)
+        R = list(ex.map(tryone, [(st, ch, allow_death, f) for f in F]))
         n += len(R)
         nx = {}
         at = G[k + 1][0]['a'] if k + 1 < len(G) else 10**9
@@ -427,7 +438,7 @@ def main():
         a = [ch, '--plan', pl, '--tag', 'f', '--lo', str(lo), '--hi', str(hi + sh)] + args
         if seed:
             a += ['--x', ((args[args.index('--x') + 1] + ',') if '--x' in args else '') + f'seed={seed}']
-        return scan.parser().parse_args(a)
+        return planners.parse_args(scan.parser(), a + planners.flags(ZZ))
 
     def chunks(n):  # 一间房切成几截分头搜：到时间也能留下已经搜完的
         o = []
@@ -550,7 +561,7 @@ def main():
                                 '300',
                                 '--total',
                                 '1500',
-                            ],
+                            ] + planners.flags(ZZ),
                             None,
                         )
                         for j in sorted(J, key=lambda j: -worth(j, None))
@@ -582,7 +593,7 @@ def main():
                                 '40000',
                                 '--frm',
                                 str(f),
-                            ],
+                            ] + planners.flags(ZZ),
                             None,
                         )
                         for j in sorted((j for j in J if j < len(mh)), key=lambda j: -worth(j, None))
@@ -668,7 +679,9 @@ def main():
             return k + ' ' + ' '.join(x for x in a[1] if not str(x).endswith('.json'))
         n9 = a[2][6]
         b9 = os.path.basename(n9.plan)
-        return f"{k} {a[2][3]} {n9.igt} {n9.resets} {n9.width} {n9.x}" + ('' if b9 == '原稿.json' else ' ' + b9)
+        opts = ' '.join(planners.flags(n9))
+        basekey = f"{k} {a[2][3]} {n9.igt} {n9.resets} {n9.width} {n9.x}"
+        return basekey + (' ' + opts if opts else '') + ('' if b9 == '原稿.json' else ' ' + b9)
 
     if os.path.exists(DF):  # 同一份原稿、同一版程序的才认
         for l in open(DF):

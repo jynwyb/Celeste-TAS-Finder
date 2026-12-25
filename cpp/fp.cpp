@@ -2,6 +2,7 @@
 // 模型在 lite2.hpp，束搜索在 beam2.hpp。
 // 用法：fp 任务.json 输出.jsonl。先让人类按键在模型里走一遍，和真模拟器的出房状态对不上就退出（码 3），不搜。
 #include "beam2.hpp"
+#include "route_search.hpp"
 #include "held.hpp"
 #include "seek.hpp"
 #include <cstdio>
@@ -166,6 +167,19 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     auto SS = [&](const char *q) {
         return get(q)->s;
     };
+    auto valid = [&](const char *name, double lo, double hi, bool whole = false) {
+        auto p = get(name);
+        return !p || (p->t == JV::NUM && p->n >= lo && p->n <= hi && (!whole || std::floor(p->n) == p->n));
+    };
+    if (!valid("planner", 0, 3, true) ||
+        (F("planner", 0) &&
+         (!valid("steps", 1, 1e12, true) || !valid("frontierMiB", 8, 8192) ||
+          !valid("W", 1, 1e9, true) || !valid("openShare", .01, .95) || !valid("terrain", 0, 1) ||
+          !valid("weight", .1, 12) || !valid("gains", 1, 32, true) || !valid("seed", -1e15, 1e15)))) {
+        fprintf(stderr, "invalid planner option for window %d\n", wi);
+        return 3;
+    }
+    const int planner = int(F("planner", 0));
     DT = 0.0166667f;
     bool core = W.core;
     if (auto q = get("boss")) {
@@ -2099,7 +2113,9 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     std::vector<MG> mg;
     std::unordered_set<uint64_t> mseen;
-    std::vector<std::pair<float, uint32_t>> mv[3];
+    int gains = planner ? (int)std::clamp(F("gains", 3), 1., 32.) : 3;
+    uint64_t continuationSteps = 0;
+    std::vector<std::vector<std::pair<float, uint32_t>>> mv(gains);
     std::vector<char> isT(hp.size() + 1, 0);
     if (auto q = get("taus"))
         for (auto &z : q->a)
@@ -2311,6 +2327,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                  pm = (h & ~(3u << 4)) | (q.pj ? (h >> 4 & 3 ? h & (3u << 4) : 1u << 4) : 0);
         tcN++;
         for (i++; i <= last && i < (int)k.size(); i++) {
+            continuationSteps++;
             m.step(q.s, toInK(k[i], pm));
             pm = kmask(k[i]);
             if (q.s.dead) {
@@ -2328,7 +2345,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     if (MM > 0)
         c.see = [&](uint32_t i, const Node &n) {
-            for (int L = lead; L <= lead + 2; L++) {
+            for (int L = lead; L < lead + gains; L++) {
                 int tau = n.s.igt + L;
                 if (tau < 1 || tau >= (int)hp.size() || !isT[tau])
                     continue;
@@ -2349,12 +2366,12 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             trace(t, f);
         lastn = f.size();
         mxn = std::max(mxn, lastn);
-        stopT = t + 1;
+        stopT = std::max(stopT, t + 1);
         double q = (el() - t0);
         if (F("v", 0) && t % 10 == 9)
             fprintf(stderr, "t %d 状态 %zu 用 %.0f 秒\n", t + 1, f.size(), q);
         if (MM > 0)
-            for (int L = lead; L <= lead + 2; L++) {
+            for (int L = lead; L < lead + gains; L++) {
                 auto &v = mv[L - lead];
                 std::sort(v.begin(), v.end());
                 int got = 0, nd9 = 0, nt9 = 0;
@@ -2394,7 +2411,15 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         roots.push_back(n0);
     c.T = tgt + maxL;
     Result R;
-    run(R, W, roots, c);
+    if (planner && (H.n.empty() || roots.empty())) {
+        fprintf(stderr, "missing reference or search roots for window %d\n", wi);
+        return 3;
+    }
+    route::Lineage lineage;
+    if (planner)
+        route::run(R, W, roots, c, H.n, lead, tgt, F, wi, continuationSteps, lineage);
+    else
+        run(R, W, roots, c);
     std::vector<std::pair<double, size_t>> o;
     for (size_t i = 0; i < R.goals.size(); i++)
         o.push_back({gap(R.s(R.goals[i])) + .25 * oth(R.s(R.goals[i])), i});
@@ -2466,6 +2491,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     }
     std::sort(mg.begin(), mg.end(), [](const MG &a, const MG &b) { return a.o < b.o; });
     int MO = std::min<int>(mg.size(), (int)F("m_out", 600));
+    if (planner)
+        lineage.report(wi, mg, MO);
     for (int i = 0; i < MO; i++) {
         auto &z = mg[i];
         int root = 0;
@@ -2500,6 +2527,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     return 0;
 }
 int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: fp job.json output.jsonl\n");
+        return 2;
+    }
     JV J = jparse(read_file(argv[1]));
     auto F = [&](const char *k, double d) {
         auto p = J.get(k);
@@ -2538,6 +2569,10 @@ int main(int argc, char **argv) {
     lite::setCP(W);
     Keys k = planKeys(J["plan"].s);
     FILE *f = fopen(argv[2], "w");
+    if (!f) {
+        perror(argv[2]);
+        return 2;
+    }
     int rc = 0;
     if (auto ws = J.get("wins")) {
         for (size_t i = 0; i < ws->a.size(); i++) {

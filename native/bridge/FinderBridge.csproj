@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RefDir Condition="'$(RefDir)'==''">../../sim/ref</RefDir>
+    <DebugType>embedded</DebugType>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(RefDir)/Celeste.dll" Private="false" />
+    <Reference Include="$(RefDir)/FNA.dll" Private="false" />
+    <Reference Include="$(RefDir)/MMHOOK_Celeste.dll" Private="false" />
+    <Reference Include="$(RefDir)/CelesteTAS-EverestInterop.dll" Private="false" />
+    <Reference Include="$(RefDir)/StudioCommunication.dll" Private="false" />
+  </ItemGroup>
+</Project>

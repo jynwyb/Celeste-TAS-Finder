@@ -5,10 +5,11 @@ from paths import ROOT, SIM, MAPS, STARTS, DATA, WORK, FP, CHAPTERS
 
 T = 170000  # 计时的一帧
 CH = {}
-for l in open(CHAPTERS, encoding='utf-8'):
-    f = l.split('#')[0].split()
-    if len(f) >= 6:
-        CH[f[0]] = dict(tas=f'{DATA}/tas/{f[1]}', start=f'{STARTS}/{f[2]}.json', line=f[3], sid=f[4], side=f[5])
+with open(CHAPTERS, encoding='utf-8') as chapters:
+    for l in chapters:
+        f = l.split('#')[0].split()
+        if len(f) >= 6:
+            CH[f[0]] = dict(tas=f'{DATA}/tas/{f[1]}', start=f'{STARTS}/{f[2]}.json', line=f[3], sid=f[4], side=f[5])
 TOL = {'6A'}  # 这一章的人类路线里有保存退出，不能一死就停
 KEEP = int(os.environ.get('SIM_KEEP', 2))  # 用完的模拟器留几个接着用：新开一个要重新热身，很慢
 WHOLE = WORK + '/whole'  # 整份稿子放一遍的结果记在这里
@@ -71,7 +72,7 @@ def _whole(st, q):
 
 class Sim:
     def __init__(self, st):
-        self.st = st
+        self.st = os.fspath(st)
         self.p = None
         self.busy = False
         if st in _ck:
@@ -88,7 +89,12 @@ class Sim:
             _end(self.p)
             self.p = _spawn()
             self.busy = False
-            self._ask({'state': self.st})  # 留着的坏了，或者起点读不进去：换个新的再读，免得拿上一个起点去回答
+            reply = self._ask({'state': self.st})  # 留着的坏了，或者起点读不进去：换个新的再读，免得拿上一个起点去回答
+
+            if not reply.get('ok'):
+                _end(self.p)
+                self.p = None
+                raise RuntimeError(reply.get("error","state load failed"))
 
     def _ask(self, q):
         self.busy = True
@@ -166,7 +172,8 @@ def pack(f):
 
 
 def human(ch):
-    return expand(json.load(open(f'{DATA}/{ch}.json'))['inputs'])
+    with open(f'{DATA}/{ch}.json', encoding='utf-8') as plan:
+        return expand(json.load(plan)['inputs'])
 
 
 def tasplan(tas, ch, line=None):
@@ -230,9 +237,11 @@ def state_at(s, fr, i):
 
 def ckpt(st, fr, path):
     _ck.add(path)
-    with open(path, 'w') as f:
+    with open(st, encoding='utf-8') as start:
+        base = start.read()
+    with open(path, 'w', encoding='utf-8') as f:
         f.write(
-            '{"format":"celeste-sim-checkpoint/1","inputs":' + json.dumps(pack(fr)) + ',"base":' + open(st).read() + '}'
+            '{"format":"celeste-sim-checkpoint/1","inputs":' + json.dumps(pack(fr)) + ',"base":' + base + '}'
         )
     return path
 
