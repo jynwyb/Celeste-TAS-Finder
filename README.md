@@ -36,3 +36,5 @@ python3 finder/refine.py 1A --plan data/1A.json --frames 300-600 --min 20 --out 
 
 - [搜索参数与续跑](docs/refine.md) · [练习题与验收](bench/README.md) · [等预算对照结果](docs/ab-benchmark.md)
 - 只支持能无死亡、无存退放到章末的原稿。请勿将 AI 参与生成的改稿提交至人类 TAS 仓库。
+
+代码沿用[上游 Finder](https://github.com/fluency753/Celeste-TAS-Finder) 的 [MIT 许可](LICENSE)。摇杆换算参考 [CelesteTAS](https://github.com/EverestAPI/CelesteTAS-EverestInterop)。题库中的 TAS 由[原作者](https://github.com/VampireFlower/CelesteTAS)创作，不在代码许可范围内。
