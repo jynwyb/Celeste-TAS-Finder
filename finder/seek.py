@@ -423,25 +423,3 @@ THF = {
         'OnPedestal',
     ]
 }
-
-
-def theoat(r):
-    """放完一串按键以后西奥的样子（连间搜索的起点用），和 ext.py 里 theo 一行同样的 15 个数；没有西奥就是 None"""
-    o = None
-    L = [(v[-1][0], v[-1]) for k, v in (r.get('tracked') or {}).items() if '.TheoCrystal' in k and v]
-    e = max([i for i, _ in L] or [0])
-    for i, q in L:
-        if i < e or q[12]:
-            continue
-        z = (
-            [1 if q[4] else 0, q[1], q[2]]
-            + list(q[3] or [0, 0])
-            + [q[5] or 0, q[6] or 0]
-            + list(q[7] or [0, 0])
-            + list(q[8] or [0, 0])
-            + list(q[9] or [0, 0])
-            + [q[10] or 0, q[11] or 0]
-        )
-        if o is None or z[0]:
-            o = z
-    return o

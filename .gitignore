@@ -14,3 +14,12 @@ __pycache__/
 
 /native/bridge/bin/
 /native/bridge/obj/
+
+# 本地 TAS 基线与取回的资产，只留在本机
+/baselines/
+/assets/
+
+# Local working copies and experiment data
+/.venv/
+/*.zip
+*.sqlite3*

@@ -886,7 +886,8 @@ struct Cfg {
 // 一层状态：只有一块池子，每个状态只存这间房用得到的几段（ly）；第 i 名放在第 sl[i] 格，回溯记录是 rc[i]。用的时候摊开成完整的一份，没存的段是默认值
 struct Beam {
     Lay ly;
-    size_t st = 0, nx = 0;
+    size_t st = 0, nx = 0; // st is also the full packed stride used by immutable goals.
+    SharedTail tails;
     Big mem, tb;
     Node *tmp = nullptr;
     Back bk;
@@ -911,9 +912,24 @@ struct Beam {
         sl.clear();
         rc.clear();
     }
-    char *at(uint32_t k) const { return mem.p + (size_t)k * st; }
+    size_t stride() const { return tails.layout.by ? SharedTail::hot : st; }
+    char *at(uint32_t k) const { return mem.p + (size_t)k * stride(); }
+    void store(uint32_t k, const Node &n) {
+        if (!tails.layout.by) return ly.pack(at(k), &n);
+        Lay::cp(at(k), reinterpret_cast<const char *>(&n), SharedTail::hot);
+        tails.store(k, &n);
+    }
+    void load(Node &n, uint32_t k) const {
+        if (!tails.layout.by) return ly.open(&n, at(k));
+        Lay::cp(reinterpret_cast<char *>(&n), at(k), SharedTail::hot);
+        tails.layout.open(&n, tails.at(tails.ids[k]));
+    }
+    void release(uint32_t k) {
+        if (tails.layout.by) tails.release(k);
+        fre.push_back(k);
+    }
     const Node &operator[](size_t i) const {
-        ly.open(tmp, at(sl[i]));
+        load(*tmp, sl[i]);
         return *tmp;
     }  // 摊开到同一块地方：下一次取就盖掉了
     uint32_t get() {
@@ -922,10 +938,10 @@ struct Beam {
             fre.pop_back();
             return k;
         }
-        if ((nx + 1) * st > mem.len) {
+        if ((nx + 1) * stride() > mem.len) {
             Big q;
             q.make(mem.len * 2);
-            std::memcpy(q.p, mem.p, nx * st);
+            std::memcpy(q.p, mem.p, nx * stride());
             mem.swap(q);
         }
         return (uint32_t)nx++;
@@ -958,425 +974,6 @@ struct Result {
         return B.tmp->s;
     }
 };
-inline void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c) {
-    Beam &F = R.B;
-    F.init(std::max((size_t)c.width, roots.size()));
-    const Lay ly = F.ly;
-    const size_t st = F.st;
-    F.bk.roots(roots.size());
-    Big sb;
-    Node *nb = Beam::mkN(sb, 3);
-    auto nd = [&](size_t k) -> Node & {
-        return *(Node *)((char *)nb + k * Beam::full());
-    };
-    Node &pa = nd(0), &ch = nd(1), &g9 = nd(2);  // pa：正在展开的那个；ch：走出来的孩子；g9：排动作用的那一份
-    for (size_t i = 0; i < roots.size(); i++) {
-        uint32_t k = F.get();
-        pa = roots[i];
-        ly.pack(F.at(k), &pa);
-        F.sl.push_back(k);
-        F.rc.push_back((uint32_t)i);
-        F.who.push_back((uint32_t)i);
-    }
-    int firstGoal = -1;
-    const bool wy = windy(W);
-    bool two = c.share2 > 0 && c.cell2, three = two && c.share3 > 0 && c.cell3;
-    Arr<uint64_t> c1, c2, c3, ex;
-    Arr<float> s1, s2, s3;
-    Arr<uint32_t> par;
-    Arr<Act> act;
-    Uniq uq;
-    Sort9 so;
-    std::vector<O9> o;
-    std::vector<uint32_t> U;  // 候选分列存；U：去重以后留下的下标
-    // 按格子留前 per 名，再按（格内名次，分数）截到 w 个
-    auto pick = [&](std::vector<uint32_t> &ix, int w, int B) {
-        const uint64_t *ce = (B == 2 ? c3 : B ? c2 : c1).d();
-        const float *sc = (B == 2 ? s3 : B ? s2 : s1).d();
-        o.clear();
-        so.run(U, ce, sc, ex.d(), [&](const K9 *i, const K9 *e) {
-            while (i < e) {
-                const uint64_t cc = i->c;
-                int k = 0;
-                float ls = 0;
-                for (; i < e && i->c == cc; i++) {
-                    const float z = und(i->d);
-                    if (k < c.per && (k == 0 || std::fabs(z - ls) > 2e-3f)) {
-                        o.push_back({(uint64_t)k++ << 32 | i->d, ex[i->i], z, i->i});
-                        ls = z;
-                    }
-                }
-            }
-        });  // 同一格里分数一模一样的只留一个（差别只在无关紧要的计时上）
-        if (B == 1 && !c.band.empty() &&
-            (int)o.size() > w) {  // 分档保底：离人类路线远的（绕路的）也留一份，不全让近的占满
-            size_t nb = c.quota.size();
-            std::vector<std::vector<O9>> g(nb);
-            for (auto &z : o) {
-                float q = -z.sc;
-                size_t k = 0;
-                while (k < c.band.size() && q >= c.band[k])
-                    k++;
-                g[std::min(k, nb - 1)].push_back(z);
-            }
-            std::vector<O9> r;
-            int left = w;
-            std::vector<size_t> tk(nb, 0);
-            for (size_t k = 0; k < nb; k++) {
-                tk[k] = std::min<size_t>(g[k].size(), (size_t)(c.quota[k] * w));
-                left -= (int)tk[k];
-            }
-            for (size_t k = 0; k < nb && left > 0; k++) {
-                size_t m = std::min<size_t>(g[k].size() - tk[k], left);
-                tk[k] += m;
-                left -= (int)m;
-            }
-            for (size_t k = 0; k < nb; k++) {
-                if (tk[k] < g[k].size()) {
-                    if (k >= 3)
-                        std::nth_element(g[k].begin(), g[k].begin() + tk[k], g[k].end(), [&](const O9 &a, const O9 &b) {
-                            if (a.k >> 32 != b.k >> 32)
-                                return a.k >> 32 < b.k >> 32;
-                            return ce[a.i] * 0x9e3779b97f4a7c15ull < ce[b.i] * 0x9e3779b97f4a7c15ull;
-                        });
-                    else
-                        std::nth_element(g[k].begin(), g[k].begin() + tk[k], g[k].end(), ltO);
-                }
-                r.insert(r.end(), g[k].begin(), g[k].begin() + tk[k]);
-            }
-            o.swap(r);
-        }
-        if ((int)o.size() > w) {
-            std::nth_element(o.begin(), o.begin() + w, o.end(), ltO);
-            o.resize(w);
-        }  // 截断以后的先后次序会影响下一帧，所以这一步的算法不能换
-        ix.clear();
-        for (auto &z : o)
-            ix.push_back(z.i);
-    };
-    auto pickM = [&](std::vector<uint32_t> &ix, int w) {
-        std::sort(ix.begin(), ix.end(), [&](uint32_t a, uint32_t b) {
-            if (c2[a] != c2[b])
-                return c2[a] < c2[b];
-            if (c1[a] != c1[b])
-                return c1[a] < c1[b];
-            if (s1[a] != s1[b])
-                return s1[a] > s1[b];
-            return ex[a] < ex[b];
-        });
-        std::vector<std::pair<int, uint32_t>> o;
-        std::vector<std::pair<size_t, size_t>> g;
-        for (size_t i = 0; i < ix.size();) {
-            size_t j = i, o0 = o.size();
-            while (j < ix.size() && c2[ix[j]] == c2[ix[i]]) {
-                size_t k = j;
-                int r = 0;
-                while (k < ix.size() && c2[ix[k]] == c2[ix[i]] && c1[ix[k]] == c1[ix[j]]) {
-                    if (r < c.per)
-                        o.push_back({r, ix[k]});
-                    r++;
-                    k++;
-                }
-                j = k;
-            }
-            g.push_back({o0, o.size()});
-            i = j;
-        }
-        size_t lo = 1, hi = 1;
-        for (auto &z : g)
-            hi = std::max(hi, z.second - z.first);
-        auto tot = [&](size_t K) {
-            size_t t = 0;
-            for (auto &z : g)
-                t += std::min(K, z.second - z.first);
-            return t;
-        };
-        if (tot(hi) <= (size_t)w)
-            lo = hi;
-        else
-            while (lo < hi) {
-                size_t m = (lo + hi + 1) / 2;
-                if (tot(m) <= (size_t)w)
-                    lo = m;
-                else
-                    hi = m - 1;
-            }
-        ix.clear();
-        for (auto &z : g) {
-            auto b = o.begin() + z.first, e = o.begin() + z.second;
-            size_t K = std::min(lo, z.second - z.first);
-            auto lt = [&](const std::pair<int, uint32_t> &a, const std::pair<int, uint32_t> &q) {
-                if (a.first != q.first)
-                    return a.first < q.first;
-                if (s1[a.second] != s1[q.second])
-                    return s1[a.second] > s1[q.second];
-                return ex[a.second] < ex[q.second];
-            };
-            if (K < z.second - z.first)
-                std::nth_element(b, b + K, e, lt);
-            for (size_t i = 0; i < K; i++)
-                ix.push_back((b + i)->second);
-        }
-    };
-    auto sg9 = [](const S &s) {
-        const int p = s.sgP;
-        return p < 1    ? 0.f
-               : p == 1 ? 6 - s.sgT * 60
-               : p == 2 ? 6 + s.sgR * 30
-               : p == 3 ? 36.f
-               : p == 4 ? 37 + (2 - s.sgT) * 60
-                        : 160.f;
-    };  // 触碰开关全碰亮以后，门走了几帧
-    const bool slow =
-        W.skS ||
-        !W.dts
-             .empty();  // 有慢动作的房间：各个状态的一帧不一样长，展开之前先定好（step 里每一步开头也会定），和走的先后无关
-    Far far;
-    far.make(W);
-    uint64_t sx[128];  // sx：同一个父亲已经走出来的摘要
-    struct Out {
-        uint32_t i;
-        Act a;
-    };
-    std::vector<Out> xs;
-    const uint32_t NIL = Back::NIL;
-    std::vector<uint32_t> nwh,
-        lv;  // lv：占着的格子，从前到后；xs：这一层出了房的（父亲名次、动作），层末按名次的先后重走一遍、结算
-    std::vector<Act> as;
-    std::vector<uint32_t> A, B9, C9, ct, li, nsl, nrc;
-    std::vector<char> in;
-    for (int t = 0; t < c.T && !F.empty(); t++) {
-        LSim m(W);
-        m.far = &far;
-        const size_t P = F.size();
-        uq.clear();
-        for (auto p : {&c1, &c2, &c3, &ex})
-            p->n = 0;
-        for (auto p : {&s1, &s2, &s3})
-            p->n = 0;
-        par.n = 0;
-        act.n = 0;
-        auto out = [&](const Node &n, uint64_t x, size_t i, Act a) {
-            const float st9 = 1e-5f * std::min(110.f, std::max(0.f, n.s.stam)) +
-                              (W.hasSG ? 4e-5f * sg9(n.s) : 0.f); /* 别的都一样时留体力多的 */
-            uq.cnt[Uniq::hi(x)]++;
-            ex.add(x);
-            par.add((uint32_t)i);
-            act.add(a);
-            if (c.both) {
-                uint64_t C[3];
-                float Z[3];
-                c.both(n, C, Z);
-#ifdef CHKSC
-                if (C[0] != c.cell(n) || C[1] != c.cell2(n) || Z[0] != c.score(n) || Z[1] != c.score2(n)) {
-                    fprintf(stderr, "两种算法不一样 t%d %d %d %d %d | %.9g %.9g | %.9g %.9g\n", t, C[0] != c.cell(n),
-                            C[1] != c.cell2(n), Z[0] != c.score(n), Z[1] != c.score2(n), Z[0], c.score(n), Z[1],
-                            c.score2(n));
-                    static int nb = 0;
-                    if (++nb > 20)
-                        abort();
-                }
-#endif
-                c1.add(C[0]);
-                s1.add(Z[0] + st9);
-                if (two) {
-                    c2.add(C[1]);
-                    s2.add(Z[1] + st9);
-                    if (three) {
-                        c3.add(C[2]);
-                        s3.add(Z[2] + st9);
-                    }
-                }
-                return;
-            }
-            c1.add(c.cell(n));
-            s1.add(c.score(n) + st9);
-            if (two) {
-                c2.add(c.cell2(n));
-                s2.add(c.score2(n) + st9);
-                if (three) {
-                    c3.add(c.cell3(n));
-                    s3.add(c.score3(n) + st9);
-                }
-            } else if (c.macro)
-                c2.add(c.macro(n));
-        };
-        auto fin = [&](const Node &n, uint32_t i, Act a) {
-            const int g = c.goal(n);
-            if (g != -1 && g && (int)R.goals.size() < c.maxGoals) {
-                R.goals.push_back({t, F.bk.pin(F.rc[i]), a, R.keep(n)});
-                if (firstGoal < 0)
-                    firstGoal = t;
-            }
-        };  // 出了房的：要不要、要就记下
-        const size_t nk = F.who.size();
-        xs.clear();
-        lv.clear();
-        for (size_t k = 0; k < nk; k++)
-            if (F.who[k] != NIL)
-                lv.push_back((uint32_t)k);
-        for (size_t l = 0; l < P; l++) {
-            const uint32_t k = lv[l], i = F.who[k];
-            if (l + 1 < P)
-                pre64(F.at(lv[l + 1]), st);
-            ly.open(&pa, F.at(k));
-            if (slow)
-                m.setDT(
-                    pa.s); /* 父亲按在内存里挨着的次序走，不按名次跳着读；和次序有关的几处（重复的留谁、出房的结算、不用截断时的排法）都按名次来 */
-            m.look(pa.s);
-            const Node &f = pa;
-            if (paused(W, f.s))
-                as.assign(1, mk(0, 0, 0, 0)); /* 暂停中：按什么都一样 */
-            else if (wy || f.s.chs) {
-                ly.copy(&g9, &f);
-                preMove(m, g9.s);
-                gen(m, g9, as, c.op);
-                genMore(m, g9, as, c.op);
-            } else {
-                gen(m, f, as, c.op);
-                genMore(m, f, as, c.op);
-            }
-            int sn = 0;
-            for (Act ac : as) {
-                if (c.filt && !c.filt(f, ac))
-                    continue;
-                Node &n = ch;
-                ly.copy(&n, &f);
-                apply(m, n, ac);
-                if (n.s.dead)
-                    continue;
-                if (n.s.exit)
-                    fixExit(n.s);
-                if (c.prune && c.prune(n))
-                    continue;
-                if (n.s.exit) {
-                    xs.push_back({i, ac});
-                    continue;
-                }
-                const uint64_t x = exact(n);
-                bool du = false;
-                for (int q = 0; q < sn; q++)
-                    du |= sx[q] == x;
-                if (du)
-                    continue;
-                if (sn < 128)
-                    sx[sn++] = x;
-                out(n, x, i, ac);
-            }
-        }
-        std::stable_sort(xs.begin(), xs.end(), [](const Out &a, const Out &b) { return a.i < b.i; });
-        for (size_t z = 0; z < xs.size(); z++) {
-            const uint32_t i = xs[z].i;
-            if (!z || i != xs[z - 1].i) {
-                ly.open(&pa, F.at(F.sl[i]));
-                m.look(pa.s);
-            }
-            ly.copy(&ch, &pa);
-            apply(m, ch, xs[z].a);
-            fixExit(ch.s);
-            fin(ch, i, xs[z].a);
-        }
-        uq.run(ex, par, U);
-        const size_t V = U.size();
-        auto all = [&] {
-            ct.assign(P + 1, 0);
-            for (uint32_t q : U)
-                ct[par[q] + 1]++;
-            for (size_t p = 0; p < P; p++)
-                ct[p + 1] += ct[p];
-            A.resize(V);
-            for (uint32_t q : U)
-                A[ct[par[q]]++] = q;
-        };  // 全留：按父亲名次排回来
-        if (c.macro) {
-            all();
-            if ((int)V > c.width / 4)
-                pickM(A, c.width);
-        } else if (two && (int)V > c.width) {
-            pick(A, (int)(c.width * (1 - c.share2 - (three ? c.share3 : 0))), 0);
-            in.assign(ex.n, 0);
-            for (uint32_t i : A)
-                in[i] = 1;
-            pick(B9, (int)(c.width * c.share2), 1);
-            for (uint32_t i : B9)
-                if (!in[i]) {
-                    in[i] = 1;
-                    A.push_back(i);
-                }
-            if (three) {
-                pick(C9, (int)(c.width * c.share3), 2);
-                for (uint32_t i : C9)
-                    if (!in[i])
-                        A.push_back(i);
-            }
-        } else if ((int)V > c.width)
-            pick(A, c.width, 0);
-        else
-            all();
-        // 选中的真正走出来：按上一帧的状态归堆，没有后代的格子先腾出来；摊开以后原来那格也腾出来，所以一块池子够用
-        const size_t C = A.size();
-        ct.assign(P + 1, 0);
-        for (uint32_t q : A)
-            ct[par[q] + 1]++;
-        li.resize(C);
-        F.fre.clear();
-        for (size_t k = nk; k-- > 0;)
-            if (F.who[k] == NIL || !ct[F.who[k] + 1])
-                F.fre.push_back((uint32_t)k);
-        for (size_t p = 0; p < P; p++)
-            ct[p + 1] += ct[p];
-        for (size_t j = 0; j < C; j++)
-            li[ct[par[A[j]]]++] = (uint32_t)j;
-        nsl.resize(C);
-        nrc.resize(C);
-        nwh.assign(nk, NIL);
-        for (size_t l = 0; l < P; l++) {
-            const uint32_t k9 = lv[l], p = F.who[k9];
-            if (l + 12 < P)
-                _mm_prefetch((const char *)&F.bk.r[F.rc[F.who[lv[l + 12]]]], _MM_HINT_T0);
-            if (l + 5 < P) {
-                const uint32_t g = F.bk.r[F.rc[F.who[lv[l + 5]]]].par;
-                if (g != NIL)
-                    _mm_prefetch((const char *)&F.bk.r[g], _MM_HINT_T0);
-            } /* 回溯记录：先取自己的，过几个再取它上一条的 */
-            size_t u = p ? ct[p - 1] : 0;
-            const size_t v = ct[p];
-            if (u < v) {
-                if (l + 1 < P)
-                    pre64(F.at(lv[l + 1]), st);
-                ly.open(&pa, F.at(k9));
-                m.look(pa.s);
-                F.fre.push_back(k9);
-                for (; u < v; u++) {
-                    const uint32_t j = li[u], q = A[j], k = F.get();
-                    Node *n = &pa;
-                    if (u + 1 < v) {
-                        ly.copy(&ch, &pa);
-                        n = &ch;
-                    }
-                    apply(m, *n, act[q]);
-                    if (c.see)
-                        c.see(j, *n);
-                    ly.pack(F.at(k), n);
-                    if (k >= nwh.size())
-                        nwh.resize(k + 1, NIL);
-                    nwh[k] = j;
-                    nsl[j] = k;
-                    nrc[j] = F.bk.mk(F.rc[p], act[q]);
-                }
-            }
-            F.bk.rel(F.rc[p]);
-        }
-        F.sl.swap(nsl);
-        F.rc.swap(nrc);
-        F.who.swap(nwh);
-        if (c.hook)
-            c.hook(t, F);
-        if (firstGoal >= 0 && t >= firstGoal + c.stopAfterGoal)
-            break;
-    }
-}
-// 从一条回溯记录倒着找回动作；root 返回起点下标
 inline std::vector<Act> path(const Result &R, uint32_t k, int *root = nullptr) {
     std::vector<Act> p;
     const Back &b = R.B.bk;
@@ -1457,12 +1054,6 @@ inline Keys toKeys(const World &W, Node n, const std::vector<Act> &p, unsigned p
         }
     }
     return o;
-}
-inline void writePlan(const std::string &f, const Keys &k) {
-    Keys q;
-    for (auto &s : k)
-        q.push_back(anaStr(s));
-    write_file(f, "{\"input_format\":\"celeste_ai\",\"inputs\":" + inputs_json(compressK(q)) + "}");
 }
 // 从房间进入帧 e 装入，按计划在 lite 里走到 cut
 inline Node seed(const World &W, const std::string &state, const Keys &k, int e, int cut, bool hold) {

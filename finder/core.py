@@ -1,7 +1,7 @@
 """底层：模拟器进程、按键展开、读人类路线、存检查点、换字段。路径都在 paths.py。"""
 
 import json, os, re, subprocess, tempfile, itertools, hashlib, atexit
-from paths import ROOT, SIM, MAPS, STARTS, DATA, WORK, FP, CHAPTERS
+from paths import ROOT, SIM, MAPS, STARTS, DATA, WORK, FP, CHAPTERS, NATIVE
 
 T = 170000  # 计时的一帧
 CH = {}
@@ -60,13 +60,13 @@ def _whole(st, q):
     ):
         return None
     if st not in _wk:
-        _wk[st] = json.dumps(
-            [
-                [p, os.stat(p).st_size, os.stat(p).st_mtime_ns]
-                for p in (SIM, os.path.join(os.path.dirname(SIM), 'celeste-sim.dll'), os.path.abspath(st))
-                if os.path.exists(p)
-            ]
-        )
+        files = [SIM, os.path.join(os.path.dirname(SIM), 'celeste-sim.dll'), os.path.abspath(st)]
+        if NATIVE:
+            files += [os.path.join(ROOT, 'native', 'worker.py'), os.path.join(ROOT, 'native', 'worker.sh')]
+            files += [os.path.join(ROOT, 'sim', 'mods', mod + '.zip')
+                      for mod in ('FinderBridge', 'CelesteTAS', 'SpeedrunTool')]
+        _wk[st] = json.dumps([[p, os.stat(p).st_size, os.stat(p).st_mtime_ns]
+                              for p in files if os.path.exists(p)])
     return f"{WHOLE}/{hashlib.sha1((_wk[st] + json.dumps(q)).encode()).hexdigest()[:24]}.json"
 
 
@@ -176,15 +176,6 @@ def human(ch):
         return expand(json.load(plan)['inputs'])
 
 
-def tasplan(tas, ch, line=None):
-    import tasfile
-
-    try:
-        return expand(tasfile.convert(tas, int(line or CH[ch]['line']), 'Precise' if ch == '6A' else 'Ignore'))
-    except (ValueError, IndexError, KeyError):
-        return None
-
-
 def req(fr, ch, **k):
     q = dict(inputs=pack(fr), stop_on_death=ch not in TOL, stop_on_room=False, stop_on_cutscene=False, time=True)
     q.update(k)
@@ -216,25 +207,6 @@ def rooms(r):
     return o
 
 
-def state_at(s, fr, i):
-    r = s.ask(
-        dict(
-            inputs=pack(fr[: i + 1]),
-            stop_on_death=False,
-            stop_on_room=False,
-            stop_on_cutscene=False,
-            rows='last',
-            player=True,
-            clock=True,
-            time=True,
-            digest=True,
-        )
-    )
-    if not r.get('player'):
-        raise RuntimeError('那一帧没有人物')
-    return r
-
-
 def ckpt(st, fr, path):
     _ck.add(path)
     with open(st, encoding='utf-8') as start:
@@ -244,74 +216,3 @@ def ckpt(st, fr, path):
             '{"format":"celeste-sim-checkpoint/1","inputs":' + json.dumps(pack(fr)) + ',"base":' + base + '}'
         )
     return path
-
-
-NOSET = re.compile(
-    r'^(MInput\.|Engine\.|Input\.(?!Jump\.bufferCounter|Dash\.bufferCounter|CrouchDash\.bufferCounter|Grab\.bufferCounter))'
-)
-G6 = ['x', 'y', 'vx', 'vy', '其余', '时钟']
-
-
-def differ(c, h):
-    """c、h 两份人物字段里不同的字段名（去掉位置、速度、不能改的）"""
-    return [
-        k
-        for k in h
-        if k in c and c[k] != h[k] and k not in ('Position', 'movementCounter', 'Speed') and not NOSET.match(k)
-    ]
-
-
-def mix(c, h, S, extra=None):
-    """在 c 上把 S 里的组换成 h 的值，返回 set 用的字典。extra：另外要换的单个字段名"""
-    P, M, V = list(c['Position']), list(c['movementCounter']), list(c['Speed'])
-    if 'x' in S:
-        P[0], M[0] = h['Position'][0], h['movementCounter'][0]
-    if 'y' in S:
-        P[1], M[1] = h['Position'][1], h['movementCounter'][1]
-    if 'vx' in S:
-        V[0] = h['Speed'][0]
-    if 'vy' in S:
-        V[1] = h['Speed'][1]
-    o = {'Position': P, 'movementCounter': M, 'Speed': V}
-    for k in (differ(c, h) if '其余' in S else (extra or [])):
-        o[k] = h[k]
-    return o
-
-
-def judge(r, end):
-    """(走过几次换房, 到没到同一个结尾, 错误, 死因, 计时)"""
-    if r.get('ok') is False or r.get('error'):
-        return dict(n=-1, ok=False, err=str(r.get('error'))[:200])
-    n = 0
-    dead = False
-    for e in r.get('events') or []:
-        if e[1] == 'death':
-            dead = True
-            break
-        if e[1] == 'room':
-            n += 1
-    d = r.get('deathCauses') or []
-    return dict(
-        n=n,
-        ok=(not dead) and [r.get('stop'), r.get('detail')] == end,
-        dead=dead,
-        cause=d[0][1:4] if d else None,
-        stop=[r.get('stop'), r.get('detail')],
-        t=r.get('time'),
-    )
-
-
-def batch(s, tail, ch, sets, clocks, size=64, **k):
-    out = []
-    for a in range(0, len(sets), size):
-        b = []
-        for st, ck in zip(sets[a : a + size], clocks[a : a + size]):
-            q = req(tail, ch, rows='last', death_cause=True, **k)
-            if st:
-                q['set'] = st
-            if ck:
-                q['set_clock'] = ck
-            b.append(q)
-        r = s.ask({'batch': b})
-        out += r.get('results') or [{'ok': False, 'error': str(r)[:300]}] * len(b)
-    return out

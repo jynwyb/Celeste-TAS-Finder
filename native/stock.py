@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from worker import SIM
+from worker import HERE, SIM
 
 
 def verify(repo, files, directory, trace=False):
@@ -29,13 +29,12 @@ def verify(repo, files, directory, trace=False):
             p.write_bytes(f'ExportGameInfo, /verify/{p.stem}.tsv\n'.encode()+data.removeprefix(b'\xef\xbb\xbf'))
     (directory/'manifest.json').write_text(json.dumps(manifest,indent=2))
     (directory/'list.txt').write_text(''.join(f'/verify/input/{f}\n' for f in files))
-    args=['docker','--host=unix:///var/run/docker.sock','run','--rm','--network','none',
+    args=[HERE/'sandbox.sh',
           '--mount',f'type=bind,src={directory.resolve()},dst=/verify',
           '--mount',f'type=bind,src={SIM}/mods/CelesteTAS.zip,dst=/home/ubuntu/celeste/Mods/CelesteTAS.zip,readonly',
           '--mount',f'type=bind,src={SIM}/modsettings-Everest.celeste,dst=/tmp/finder/Saves/modsettings-Everest.celeste,readonly',
           '-e','EVEREST_SAVEPATH=/tmp/finder','-e','EVEREST_HEADLESS=1',
-          os.getenv('FINDER_IMAGE','max480/everest@sha256:3555f76cd2a5549c1b80873269ba49032807a197cf4968068feac03ebf1417e3'),
-          '--sync-check-file-list','/verify/list.txt','--sync-check-result','/verify/stock.json']
+          '--','--sync-check-file-list','/verify/list.txt','--sync-check-result','/verify/stock.json']
     with (directory/'game.log').open('wb') as log:
         subprocess.run(args,stdout=log,stderr=log,check=True)
     result=json.loads((directory/'stock.json').read_text())

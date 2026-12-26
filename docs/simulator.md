@@ -77,7 +77,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 
 程序把快照的路径原样交给模拟器，内容由模拟器自己定。只有两处会直接打开它，换格式的话要跟着改：
 
-- `scan.py`、`fast.py`、`relay.py` 读 `level.room`，就是起点在哪间。
+- `bench/check.py` 读 `level.room`，就是起点在哪间。
 - `ext.py` 读章首那一刻的镜头：`level` 下的 `camera`、`cameraOffset`、`cameraLockMode`、`cameraUpwardMaxY`。读不到就跳过。
 
 另外，`core.py` 会写一种"检查点"当起点用：`{"format": "celeste-sim-checkpoint/1", "inputs": 按键, "base": 快照}`。读入时先从快照把这串按键放完，再从那里接着。

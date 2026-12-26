@@ -1,5 +1,5 @@
 #pragma once
-#include "route_score.hpp"
+#include "route_acebeam.hpp"
 #include <cstdio>
 #include <cstdint>
 #include <cmath>
@@ -46,6 +46,7 @@ inline bool after(const Entry &a, const Entry &b) {
 struct Lineage {
     enum : uint8_t { viaOpen = 1, backToBeam = 2 };
     std::vector<uint8_t> flags;
+    unsigned rescues = 0, rescueSeeds = 0;
     void link(uint32_t id, uint32_t parent, bool astar) {
         if (flags.size() <= id)
             flags.resize(size_t(id) + 1);
@@ -73,16 +74,13 @@ struct Visits {
 // This is a bounded best-first queue, not an admissible shortest path proof.
 // State pool and path ownership are shared with the ordinary Finder output.
 template <class Read>
-void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c, const std::vector<Node> &reference,
+void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c, const std::vector<Node> &reference,
          int lead, int target, Read F, int window, const uint64_t &continuationSteps, Lineage &lineage) {
-    const int mode = int(F("planner", 3));
-    const bool useBeam = mode != 2, useOpen = mode != 1;
-    const double share = useOpen ? (useBeam ? std::clamp(F("openShare", .27), .01, .95) : 1.) : 0.;
+    constexpr int mode = 4;
+    constexpr double share = .27;
     const float base = float(std::clamp(F("weight", 1.65), .1, 12.));
-    const bool anneal = F("anneal", 1) != 0;
-    const bool feedBack = F("feedBack", 1) != 0;
     const size_t memory = size_t(F("frontierMiB", 192) * 1048576.);
-    Guide guide(W, reference, lead, useOpen ? std::clamp(F("terrain", .68), 0., 1.) : 0., F("seed", 0));
+    AceGuide guide(W, reference, lead, .68, F("seed", 0));
     Beam &b = R.B;
     b.init(64);
     const size_t slots = std::max<size_t>(512, memory * 3 / 4 / (b.st + sizeof(Entry) + 64));
@@ -92,16 +90,17 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
     while (hashSize * 16 < memory / 10)
         hashSize *= 2;
     std::vector<uint64_t> seen(hashSize);
-    std::vector<Visits> visits(useOpen ? hashSize / 4 : 1);
-    b.mem.make((slots + roots.size() + 8) * b.st + sizeof(Node));
+    std::vector<Visits> visits(hashSize / 4);
+    // Capacity is based on the worst case (every tail differs), so enabling
+    // compression alone never changes beam width, eviction or search order.
+    const size_t capacity = slots + roots.size() + 8;
+    b.tails.init(b.ly, capacity);
+    b.mem.make(capacity * b.stride() + sizeof(Node));
     b.bk.roots(roots.size());
     lineage.flags.assign(roots.size(), 0);
-    auto put = [&](uint32_t k, const Node &n) {
-        b.ly.pack(b.at(k), &n);
-    };
     auto drop = [&](const Entry &e) {
         b.bk.rel(e.rec);
-        b.fre.push_back(e.slot);
+        b.release(e.slot);
     };
 
     uint64_t serial = 0, duplicates = 0, beamCalls = 0, openCalls = 0, beamExpanded = 0, openExpanded = 0, handoff = 0,
@@ -111,6 +110,10 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
     bool stopped = false;
     float weight = base;
     LSim model(W);
+    // Refresh conservative obstacle masks once per parent, not per action.
+    lite::Far far;
+    far.make(W);
+    model.far = &far;
     Counter physics{model, W, 0, uint64_t(F("steps", 2000000))};
     const bool wind = beam2::windy(W);
     std::vector<Entry> wave, next, open, batch;
@@ -120,7 +123,7 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
     };
     auto updateWeight = [&] {
         int phase = physics.calls * 3 / physics.limit;
-        if (!useOpen || !anneal || stage == phase || phase > 2)
+        if (stage == phase || phase > 2)
             return;
         stage = phase;
         weight = base * (stage == 1 ? 1.55f : .72f);
@@ -130,10 +133,6 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
         ++reweighted;
     };
     auto enqueue = [&](Entry e) {
-        if (!useOpen) {
-            drop(e);
-            return;
-        }
         if (!e.fromOpen)
             ++handoff;
         auto &v = visits[e.cell & (visits.size() - 1)];
@@ -199,7 +198,7 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
     auto makeEntry = [&](const Node &n, uint32_t rec, int d, bool astar) {
         Estimate r = guide(n);
         auto k = b.get();
-        put(k, n);
+        b.store(k, n);
         depth = std::max(depth, d);
         return Entry{r.cell, ++serial, k, rec, d, n.s.igt, r.align, r.remaining, 0, 0, astar};
     };
@@ -216,7 +215,7 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
         if (p.time >= target || p.depth >= c.T || stopped || physics.calls >= physics.limit)
             return;
         (astar ? openExpanded : beamExpanded)++;
-        b.ly.open(&parent, b.at(p.slot));
+        b.load(parent, p.slot);
         if (W.skS || !W.dts.empty())
             model.setDT(parent.s);
         model.look(parent.s);
@@ -267,7 +266,7 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
             old = sig;
             auto e = makeEntry(child, b.bk.mk(p.rec, act), p.depth + 1, astar);
             lineage.link(e.rec, p.rec, astar);
-            if (!astar || (feedBack && e.depth == joining)) {
+            if (!astar || e.depth == joining) {
                 next.push_back(e);
                 if (next.size() >= poolLimit)
                     select(maxWidth * 2);
@@ -276,16 +275,55 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
         }
         (astar ? openCalls : beamCalls) += physics.calls - before;
     };
+    auto popOpen = [&] {
+        std::pop_heap(open.begin(), open.end(), after);
+        Entry e = open.back();
+        open.pop_back();
+        return e;
+    };
+    // A beam can run into a dead end hundreds of frames before the target.
+    // Reseed it from a single depth of unexpanded open nodes. Never mix clock
+    // offsets from different depths into the beam's layer counter. Other nodes
+    // go back unchanged: neither visits nor path references are charged twice.
+    lineage.rescues = lineage.rescueSeeds = 0;
+    auto revive = [&](size_t width) {
+        if (lineage.rescues >= 3 || stopped || open.empty() ||
+            physics.calls >= physics.limit || beamCalls >= physics.limit * (1. - share))
+            return;
+        updateWeight();
+        batch.clear();
+        const auto count = std::min<size_t>(96, open.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto e = popOpen();
+            if (e.depth < c.T && e.time < target && next.size() < width &&
+                (next.empty() || e.depth == next.front().depth)) {
+                e.fromOpen = true;
+                next.push_back(e);
+            } else {
+                batch.push_back(e);
+            }
+        }
+        for (auto &e : batch) {
+            open.push_back(e);
+            std::push_heap(open.begin(), open.end(), after);
+        }
+        if (!next.empty()) {
+            ++lineage.rescues;
+            lineage.rescueSeeds += unsigned(next.size());
+        }
+    };
     auto bestFirst = [&](uint64_t until, int joining) {
         while (!open.empty() && !stopped && physics.calls < until && physics.calls < physics.limit) {
             updateWeight();
             batch.clear();
-            const size_t count = std::min<size_t>(24, open.size());
-            for (size_t i = 0; i < count; i++) {
-                std::pop_heap(open.begin(), open.end(), after);
-                batch.push_back(open.back());
-                open.pop_back();
+            size_t count = std::min<size_t>(24, open.size());
+            // A fixed batch of 24 can consume several layers' worth of A*
+            // credit near a small beam. Keep the final drain full-sized.
+            if (joining >= 0) {
+                const uint64_t cost = std::max<uint64_t>(1, (openCalls + 12) / (openExpanded + 1));
+                count = std::min<uint64_t>(count, std::max<uint64_t>(1, (until - physics.calls) / cost));
             }
+            for (size_t i = 0; i < count; i++) batch.push_back(popOpen());
             observe(batch);
             for (auto &e : batch) {
                 expand(e, true, joining);
@@ -295,11 +333,7 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
     };
     for (size_t i = 0; i < roots.size(); i++) {
         parent = roots[i];
-        Entry e = makeEntry(parent, uint32_t(i), 0, !useBeam);
-        if (useBeam)
-            wave.push_back(e);
-        else
-            enqueue(e);
+        wave.push_back(makeEntry(parent, uint32_t(i), 0, false));
     }
     double work = 12.;
     while (!wave.empty() && !stopped && physics.calls < physics.limit) {
@@ -315,13 +349,15 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
             double cost = double(beamCalls - calls) / (beamExpanded - expanded);
             work = .62 * work + .38 * std::clamp(cost, 1., 90.);
         }
-        if (useOpen && level < c.T) {
+        if (level < c.T) {
             uint64_t cap = std::min<double>(physics.limit, beamCalls / (1. - share));
             bestFirst(cap, level);
         }
         double remain = std::max(0., physics.limit * (1. - share) - beamCalls);
         size_t width = size_t(remain / (std::max(1, c.T - level) * work));
-        select(std::min(maxWidth, std::max<size_t>(8, width)));
+        width = std::min(maxWidth, std::max<size_t>(8, width));
+        select(width);
+        if (level < c.T && next.empty()) revive(width);
         for (auto &e : next)
             if (e.fromOpen) {
                 ++recovered;
@@ -332,17 +368,12 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
     }
     for (auto &e : wave)
         drop(e);
-    if (useOpen)
-        bestFirst(physics.limit, -1);
+    bestFirst(physics.limit, -1);
     // A cap can land on the final edge of an otherwise successful rejoin.
     // Observe the best unexpanded candidates without simulating new edges.
     if (!stopped && !open.empty()) {
         batch.clear();
-        while (!open.empty() && batch.size() < 256) {
-            std::pop_heap(open.begin(), open.end(), after);
-            batch.push_back(open.back());
-            open.pop_back();
-        }
+        while (!open.empty() && batch.size() < 256) batch.push_back(popOpen());
         observe(batch);
         for (auto &e : batch)
             drop(e);
@@ -356,12 +387,15 @@ void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c
             "\"beam_expanded\":%llu,\"open_expanded\":%llu,\"duplicates\":%llu,"
             "\"beam_to_open\":%llu,\"open_to_beam\":%llu,\"reweights\":%llu,\"evicted\":%llu,"
             "\"peak_wave\":%zu,\"peak_open\":%zu,\"peak_slots\":%zu,\"slot_bytes\":%zu,"
+            "\"rescues\":%u,\"rescue_seeds\":%u,\"hot_bytes\":%zu,\"tail_reuses\":%llu,\"pool_bytes\":%zu,"
             "\"depth\":%d,\"goals\":%zu,\"first_exit\":%llu,\"timeout\":%s}\n",
             window, mode, (unsigned long long)physics.calls, (unsigned long long)physics.limit,
             (unsigned long long)beamCalls, (unsigned long long)openCalls, (unsigned long long)continuationSteps,
             (unsigned long long)actions, (unsigned long long)beamExpanded, (unsigned long long)openExpanded,
             (unsigned long long)duplicates, (unsigned long long)handoff, (unsigned long long)recovered,
-            (unsigned long long)reweighted, (unsigned long long)evicted, peakWave, peakOpen, b.nx, b.st, depth,
+            (unsigned long long)reweighted, (unsigned long long)evicted, peakWave, peakOpen, b.nx, b.st,
+            lineage.rescues, lineage.rescueSeeds, b.stride(), (unsigned long long)b.tails.hits,
+            b.nx * b.stride() + b.tails.bytes(), depth,
             R.goals.size(), (unsigned long long)first, stopped ? "true" : "false");
 }
 }  // namespace route

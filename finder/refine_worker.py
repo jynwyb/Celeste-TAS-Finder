@@ -1,0 +1,283 @@
+"""Single-window CPU search and bounded native confirmation for refine.py."""
+import json
+import subprocess
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+import planners
+from core import FP, ROOT, T, Sim, expand, req
+from rejoin import Move, anchor_batch, identity, phase, verdict
+
+
+@dataclass
+class Window:
+    job: dict
+    idx: list
+    exit_idx: int
+    target: int | None  # reference next entered boundary
+    checkpoint: str
+
+
+@dataclass
+class Context:
+    H: list
+    ref: dict
+    windows: list
+    args: object
+    problem: dict | None
+
+
+def initialize(context):
+    global ctx
+    # Ctrl-C reaches the coordinator only. Finish the current SQLite batch,
+    # including its subprocesses, before the coordinator stops dispatching.
+    import os
+    os.setpgrp()
+    ctx = context
+
+
+def timing_moves(context, trial):
+    w = context.windows[trial['index']]
+    a = w.job['wins'][0]['a']
+    b = min(context.args.hi, w.idx[-1] + 1, w.exit_idx)
+    request = dict(op='timing', keys=context.H[a:b], seed=trial['options']['seed'], visit=trial['visit'])
+    for start, width in planners.decisions([request])[0]:
+        i = a + start
+        if not a <= i < i + abs(width) <= b:
+            raise ValueError('invalid timing extent')
+        yield Move(i, i+abs(width), [] if width > 0 else [context.H[i]]*2, 'timing')
+
+
+def generate(trial):
+    window = ctx.windows[trial['index']]
+    opts = trial['options']
+    job = dict(window.job, **opts)
+    job['wins'] = [dict(job['wins'][0], **opts)]
+    with tempfile.TemporaryDirectory(prefix='ab-window-') as d:
+        path, sol = Path(d)/'job.json', Path(d)/'routes.jsonl'
+        path.write_text(json.dumps(job))
+        p = subprocess.run([FP, path, sol], cwd=ROOT, text=True, capture_output=True, timeout=ctx.args.timeout)
+        if p.returncode:
+            raise RuntimeError(f'fp exit {p.returncode}: {p.stderr[-600:]}')
+        summaries = [json.loads(x) for x in p.stdout.splitlines() if x.startswith('{')]
+        if len(summaries) != 1 or summaries[0].get('w') != 0:
+            raise RuntimeError('missing fp window result')
+        if 'err' in summaries[0]:
+            if '模型不合' in p.stderr:
+                return [], dict(model_mismatch=1, steps=0, raw=0)
+            raise RuntimeError(f'fp window error: {p.stderr[-600:]}')
+        m = planners.checked(planners.metrics(p.stderr).get(0, {}), job, 0)
+        if m['timeout']:
+            raise TimeoutError('fp window timed out; reduce --max-steps or increase --timeout')
+        raw = [json.loads(line) for line in sol.read_text().splitlines()]
+    groups = []
+    a = job['wins'][0]['a']
+    for row in raw:
+        if row['w'] != 0:
+            raise ValueError('unexpected fp window')
+        if 'tau' in row:
+            if not 0 <= row['tau'] < len(window.idx):
+                raise ValueError('bad merge index')
+            b = window.idx[row['tau']] + 1
+            move = Move(a, b, expand(row['inputs']), 'merge', row['off'])
+        else:
+            move = Move(a, window.exit_idx + 1, expand(row['inputs']), 'exit', row['gap'] + .25 * row['oth'])
+        if a < move.b <= ctx.args.hi:
+            groups.append((move, row['lead']))
+    moves = planners.order('exports', [m for m, _ in groups],
+        [dict(kind=m.kind, b=m.b, lead=lead, off=m.off) for m, lead in groups])
+    return moves, dict(raw=len(raw), steps=m['steps'], tail_steps=m['tail_steps'], partial=int(bool(summaries[0]['good'])))
+
+
+def replay(sim, sequences, counts, stage, *, trace=False):
+    """Time, events and input costs always come from unmodified native play."""
+    for i in range(0, len(sequences), 16):
+        part = sequences[i:i+16]
+        asks = [req(k, ctx.args.ch, stop_on_death=True, death_cause=True,
+                    **({} if trace else {'rows': 'last'})) for k in part]
+        r = sim.ask({'batch': asks})
+        if not r.get('ok') or len(r.get('results', [])) != len(asks):
+            raise RuntimeError(f"native batch failed: {r.get('error')}")
+        for keys, x in zip(part, r['results']):
+            n = x.get('count')
+            if (not x.get('ok') or x.get('error') or type(n) is not int or not 0 < n <= len(keys)
+                    or x.get('stop') == 'error' or (x['stop'] == 'done' and n != len(keys))
+                    or not isinstance(x.get('time'), int) or not x.get('times') or x['times'][-1] != x['time']
+                    or not isinstance(x.get('events'), list) or any(not 1 <= v[0] <= n for v in x['events'])
+                    or (trace and not (len(x['times']) == len(x['frames']) == n
+                                       and x['frames'][0][0] == 1 and x['frames'][-1][0] == n))):
+                raise RuntimeError(f"bad native reply: {n}/{len(keys)} {x.get('error')}")
+            counts[stage] += 1
+            counts[stage + '_inputs'] += n
+            yield x
+
+
+def live(x):
+    return x['stop'] in ('done', 'cutscene') and not any(v[1] == 'death' for v in x['events'])
+
+
+def rank(items, op='rank'):
+    return planners.order(op, items, [dict(phase=i['phase'], off=i['move'].off,
+        kind=i['move'].kind, finish=i.get('finish')) for i in items])
+
+
+def parent_record(item, e, hi, root=None, death=None):
+    m = item['move']
+    if root is not None:
+        return dict(root, move=m.record(), phase=item['phase'], survived=(death or e+item['count'])-m.shift)
+    return dict(move=m.record(), phase=item['phase'], survived=(death or e+item['count'])-m.shift,
+                first=m.b, seam=m.seam, end=hi+m.shift, full=death is not None,
+                death=death or (None if item['live'] else e+item['count']))
+
+
+def archive(parents):
+    if not parents:
+        return []
+    rows = [dict(p, move=None, kind=p['move']['kind'], off=p['move']['off']) for p in parents]
+    return [dict(parents[i], pivot=pivot, left=lo, right=hi)
+            for i,pivot,lo,hi in planners.decisions([dict(op='parents', rows=rows)])[0]]
+
+
+def repairs(H, parents, limit, seed):
+    requests, inputs = [], []
+    for i, p in enumerate(parents):
+        m = Move.load(p['move'])
+        keys, lo, hi = m.apply(H), p['left'], p['right']
+        if not m.a <= p['first']+m.shift <= lo <= p['pivot'] < hi <= len(keys):
+            raise ValueError('bad repair bounds')
+        inputs.append((m, keys, lo, hi))
+        requests.append(dict(op='repair', seed=seed+i, limit=limit, pivot=p['pivot']-lo+1,
+            keys=[keys[lo-1] if lo else ''] + keys[lo:hi] + [keys[hi] if hi<len(keys) else '']))
+    for i, edits in enumerate(planners.decisions(requests)):
+        m, keys, lo, hi = inputs[i]
+        for label, *changes in edits:
+            segment = keys[m.a:hi]
+            for index, row in changes:
+                if not 0 <= index < hi-lo:
+                    raise ValueError('invalid repair extent')
+                segment[lo-m.a+index] = row
+            yield Move(m.a, hi-m.shift, segment, 'repair', m.off), i, label
+
+
+def evaluate(task):
+    trial, moves, previous, deferred = task
+    H, ref, args = ctx.H, ctx.ref, ctx.args
+    w = ctx.windows[trial['index']]
+    e = w.job['e']
+    hi = min(args.hi, len(ref['times']))  # Possible unused inputs after the terminal.
+    ge = ref['times'][e-1] if e else 0
+    seed = trial['options']['seed']
+    counts = Counter()
+    attempted = {identity(H)}
+    rows, parents, hits = [], list(previous), []
+    old = {}
+
+    def fresh(move):
+        if not args.lo <= move.a <= move.b <= args.hi:
+            raise ValueError('proposal outside authorized interval')
+        key = identity(move.apply(H))
+        if key in attempted:
+            return False
+        attempted.add(key)
+        return True
+
+    def short(sim, batch, stage):
+        sequences = []
+        for m in batch:
+            # Aim past the actual transition with a little slack for late entries.
+            end = min(len(H), len(ref['times']), m.b + args.lookahead)
+            if w.target is not None and w.target > m.b:
+                end = min(end, w.target + 12)
+            sequences.append(m.apply(H, e, end))
+        items = []
+        for m, x in zip(batch, replay(sim, sequences, counts, stage, trace=True)):
+            p = phase(ref, x, e, m)
+            item = dict(move=m, phase=p, count=x['count'], live=live(x),
+                        finish=(ref['time']-ge-x['time'])/T if x.get('terminal') and live(x) else None)
+            if stage == 'short':
+                item['trace'] = x
+                counts['alive'] += p['entry'] is not None
+                counts['early'] += p['entry'] is not None and p['entry'] > 0
+            item['log'] = dict(kind=m.kind, a=m.a, b=m.b, shift=m.shift, stage=stage,
+                               stop=x['stop'], **p)
+            rows.append(item['log'])
+            items.append(item)
+        return items
+
+    with Sim(w.checkpoint) as sim:
+        primary = short(sim, [m for m in moves if fresh(m)], 'short')
+        pairs = [(i['move'],i.pop('trace')) for i in rank(primary)]
+        variants = list(anchor_batch(H, ref, pairs, e, args.hi, args.radius)) if args.anchors else []
+        del pairs
+        ranked = planners.order('groups', variants, [v.kind for v in variants])
+        variants = []
+        for v in ranked:
+            if len(variants) == args.anchors:
+                break
+            if fresh(v):
+                variants.append(v)
+        pool = primary + short(sim, variants, 'anchor')
+        if args.repair:
+            parents.extend(parent_record(item, e, hi) for item in pool)
+            seeds = archive(parents)
+            attempts, groups = [], []
+            for child, i, label in repairs(H, seeds, args.repair, seed):
+                if fresh(child):
+                    old[id(child)] = (seeds[i], label)
+                    attempts.append(child)
+                    groups.append(str(i))
+            attempts = planners.order('groups', attempts, groups)[:args.repair]
+            for item in short(sim, attempts, 'repair'):
+                m = item['move']
+                root, label = old[id(m)]
+                item['log'].update(operator=label, pivot=root['pivot'])
+                parents.append(parent_record(item, e, hi, root))
+                pool.append(item)
+        ordered = rank([i for i in pool if i['live']], 'full')
+        selected = []
+        if deferred:
+            m = Move.load(deferred['move'])
+            if not args.lo <= m.a <= m.b <= args.hi:
+                raise ValueError('deferred proposal outside authorized interval')
+            log = dict(deferred['log'], stage='deferred', from_visit=deferred['visit'])
+            rows.append(log)
+            selected.append(dict(move=m, count=deferred['count'], phase=deferred['phase'], log=log))
+            ordered = [v for v in ordered if v['move'].apply(H) != m.apply(H)]
+            counts['deferred'] += 1
+        slots = args.full - len(selected)
+        selected.extend(ordered[:slots])
+        waiting = [dict(move=v['move'].record(), phase=v['phase'], count=v['count'],
+                        log=v['log'], visit=trial['visit']) for v in ordered[slots:slots+2*args.full]]
+        seq = [item['move'].apply(H, e) for item in selected]
+        for item, y in zip(selected, replay(sim, seq, counts, 'full')):
+            m = item['move']
+            log = item['log']
+            log.update(full_stop=y['stop'], full_count=e+y['count'])
+            if y['stop'] == 'death':
+                counts['dead'] += 1
+                # Deferred repairs have no original pinned interval; never branch from them.
+                if args.repair and (m.kind != 'repair' or id(m) in old):
+                    root = old[id(m)][0] if m.kind == 'repair' else None
+                    parents.append(parent_record(item, e, hi, root, e+y['count']))
+                continue
+            if not live(y) or not y.get('terminal') or (ref['stop'],ref['detail']) != (y['stop'], y['detail']):
+                continue
+            gain = ref['time'] - ge - y['time']
+            log['checkpoint_gain'] = gain/T
+            counts['finished'] += 1
+            if gain < T:
+                continue
+            # A result is never accepted from an accelerated checkpoint.
+            keys = m.apply(H)
+            with Sim(args.start) as origin:
+                verified = next(replay(origin, [keys], counts, 'verify'))
+            gains = verdict(H, keys, ref, verified, args.lo, args.hi, ctx.problem)
+            if gains and gains[0] == gain and min(gains) >= T:
+                counts['wins'] += 1
+                hits.append(dict(gain=gain/T, file_gain=gains[1]/T, move=m.record(), trial=trial))
+            else:
+                counts['rejected'] += 1
+    return dict(counts=dict(counts), rows=rows, hits=hits, waiting=waiting,
+                parents=archive(parents) if args.repair else [])

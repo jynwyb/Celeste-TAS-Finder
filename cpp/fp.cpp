@@ -171,15 +171,16 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         auto p = get(name);
         return !p || (p->t == JV::NUM && p->n >= lo && p->n <= hi && (!whole || std::floor(p->n) == p->n));
     };
-    if (!valid("planner", 0, 3, true) ||
-        (F("planner", 0) &&
-         (!valid("steps", 1, 1e12, true) || !valid("frontierMiB", 8, 8192) ||
-          !valid("W", 1, 1e9, true) || !valid("openShare", .01, .95) || !valid("terrain", 0, 1) ||
-          !valid("weight", .1, 12) || !valid("gains", 1, 32, true) || !valid("seed", -1e15, 1e15)))) {
+    if (F("planner", 0) != 4 || !valid("steps", 1, 1e12, true) || !valid("frontierMiB", 8, 8192) ||
+        !valid("W", 1, 1e9, true) || !valid("weight", .1, 12) || !valid("gains", 1, 32, true) ||
+        !valid("seed", -1e15, 1e15)) {
         fprintf(stderr, "invalid planner option for window %d\n", wi);
         return 3;
     }
-    const int planner = int(F("planner", 0));
+    if (auto dest = get("nextRoom")) {
+        auto it = std::find(W.destinations.begin(), W.destinations.end(), dest->s);
+        if (it != W.destinations.end()) W.expectedRoom = int(it - W.destinations.begin());
+    }
     DT = 0.0166667f;
     bool core = W.core;
     if (auto q = get("boss")) {
@@ -839,7 +840,6 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     bool bestF = W.fbPre;
     float bestW = W.wtx;
     bool bestL = false;
-    int bestHot = (int)F("hot", 1);
     std::vector<std::pair<float, bool>> wd{{W.wtx, false}, {W.wtx, true}};
     if (W.wtx != 0 && !W.dynW)
         for (int q = 1; q <= 90; q++)
@@ -975,7 +975,6 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                                     n0 = h.n[0];
                                     bestW = W.w0;
                                     bestL = W.windLate;
-                                    bestHot = hot;
                                     bestB = W.bOff;
                                     bestF = W.fbPre;
                                     how = std::string(way ? "真状态直接装入" : "从进房处推到窗口") +
@@ -1159,188 +1158,12 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         for (size_t t = 0; t < W.xfz.size(); t++)
             if (W.xfz[t])
                 printf("@X %zu %d\n", t, W.xfz[t]);  // 模型没算出来、照人类补上的冻结
-    if (F("path", 0) >= 2) {
-        Node n = F("path", 0) == 3 && H.n.size() ? H.raw : s0[1];
-        unsigned pm = a ? kmask(k[a - 1]) : 0;
-        n.s.hot = bestHot;
-        if (!W.dynW && !W.wts.empty() && W.wtx != 0) {
-            n.s.wx = W.w0;
-            n.s.wto = W.wtx;
-        }
-        LSim m2(W);
-        m2.spInit(n.s);
-        std::vector<std::string> in;
-        for (auto &z : get("trace")->a)
-            in.push_back(z.s);
-        printf("%d %.4f %.4f %.3f %.3f st%d d%d duck%d og%d 出%d死%d coph%d cow%.3f dcd%.3f datk%.3f jb%.3f fmT%.3f,%d "
-               "w%.1f,%.1f mv%d wr%.3f,%.1f gr%.3f vT%.3f hd%d wt%d\n",
-               0, n.s.x + n.s.rx, n.s.y + n.s.ry, n.s.vx, n.s.vy, n.s.st, n.s.dashes, n.s.duck, n.s.og, n.s.exit,
-               n.s.dead, n.s.coph, n.s.cow, n.s.dcd, n.s.datk, n.s.jb, n.s.fmT, n.s.fmx, n.s.wx, n.s.wy, n.s.moveX,
-               n.s.wrT, n.s.wr, n.s.grace, n.s.varT, n.s.hold, 0);
-        const bool dbg = getenv("DBG") != nullptr;
-        auto ex9 = [&](const S &s) {
-            if (!dbg)
-                return;
-            printf("# %d", s.igt);
-            for (size_t i = 0; i < W.kev.size(); i++)
-                printf(" K%zu(%d,%d %.4f,%.4f ph%d sp%.2f t%.4f q%d,%d d%d,%d can%d)", i, s.k[i].x, s.k[i].y, s.k[i].rx,
-                       s.k[i].ry, s.k[i].ph, s.k[i].sp, s.k[i].t, s.k[i].qx, s.k[i].qy, s.k[i].dx, s.k[i].dy,
-                       s.k[i].can);
-            for (size_t i = 0; i < W.zips.size(); i++)
-                printf(" Z%zu(%d,%d %.4f,%.4f ph%d at%.4f t%.4f)", i, s.z[i].x, s.z[i].y, s.z[i].rx, s.z[i].ry,
-                       s.z[i].ph, s.z[i].at, s.z[i].t);
-            for (size_t i = 0; i < W.sbs.size(); i++)
-                printf(" S%zu(%.0f,%.0f lerp%.4f v%.3f t%d ret%.3f)", i, s.sb[i].x, s.sb[i].y, s.sb[i].lerp, s.sb[i].v,
-                       s.sb[i].t, s.sb[i].ret);
-            for (size_t i = 0; i < W.flb.size(); i++)
-                printf(" F%zu(%d,%d %.3f ph%d sp%.1f t%.3f)", i, s.F(i).x, s.F(i).y, s.F(i).ry, s.F(i).ph, s.F(i).sp,
-                       s.F(i).t);
-            for (size_t i = 0; i < W.clouds.size(); i++)
-                printf(" C%zu(dy%d %.3f ph%d sp%.1f off%d)", i, s.cl[i].dy, s.cl[i].rem, s.cl[i].ph, s.cl[i].sp,
-                       s.cl[i].off);
-            for (size_t i = 0; i < W.mbs.size(); i++)
-                printf(" M%zu(%d,%d %.3f,%.3f ph%d sp%.1f t%.3f an%.3f ta%.3f)", i, s.mb[i].x, s.mb[i].y, s.mb[i].rx,
-                       s.mb[i].ry, s.mb[i].ph, s.mb[i].sp, s.mb[i].t, s.mb[i].an, s.mb[i].ta);
-            for (size_t i = 0; i < W.bbs.size(); i++)
-                printf(" B%zu(%d,%d %.3f,%.3f st%d ms%.1f)", i, s.bb[i].x, s.bb[i].y, s.bb[i].rx, s.bb[i].ry,
-                       s.bb[i].st, s.bb[i].ms);
-            for (size_t i = 0; i < W.crb.size(); i++)
-                printf(" c%zu(ph%d n%d t%.3f)", i, s.cb[i].ph, s.cb[i].n, s.cb[i].t);
-            for (int i = 0; i < W.pfN; i++)
-                printf(" P%d(%.4f,%.4f %.3f,%.3f ph%d h%.2f,%.2f c%.3f ly%.3f)", i, s.pf[i].x, s.pf[i].y, s.pf[i].mx,
-                       s.pf[i].my, s.pf[i].ph, s.pf[i].hx, s.pf[i].hy, s.pf[i].cT, s.pf[i].ly);
-            for (size_t i = 0; i < W.tsb.size(); i++) {
-                World::TP q = W.tsT.empty() ? World::TP{0, 0, 0, 0, false}
-                                            : W.tsT[std::min<size_t>(std::max<int>(s.tsi, 0), W.tsT.size() - 1)][i];
-                if (q.on && std::abs(q.x - s.x) < 160 && std::abs(q.y - s.y) < 160)
-                    printf(" T%zu(%d,%d %.0fx%.0f)", i, q.x, q.y, W.tsb[i].w, q.h >= 0 ? (float)q.h : W.tsb[i].h);
-            }
-            for (size_t i = 0; i < W.refills.size() && i < 16; i++)
-                if (s.rfT[i] > 0)
-                    printf(" r%zu(%.0f,%.0f %.3f)", i, W.refills[i].first, W.refills[i].second, s.rfT[i]);
-            if (W.bmOn) {
-                int r = s.igt - s.t0 + W.bsOff + s.bsP;
-                bool in = r >= 0 && r < (int)W.bmT.size();
-                printf(" 激光%d,%d %.7f 躲%.5f,%.5f 朝%d,%d", in && s.st != ATTRACT ? W.bmT[r].ph : 0, s.bmL,
-                       std::atan2(s.buy, s.bux), s.bax, s.bay, s.bfc, s.bfw);
-                if (in)
-                    for (int i = W.bmT[r].a; i < W.bmT[r].b; i++) {
-                        auto &q = W.shT[i];
-                        auto &h = s.sh[q.k];
-                        float u = h.dx / 32767.f, v = h.dy / 32767.f;
-                        printf(" 弹%d,%d,%.4f,%.4f,%d", q.k, q.st, W.bossT[r].x + h.x / 512.f + u * q.d - v * q.w,
-                               W.bossT[r].y + h.y / 512.f + v * q.d + u * q.w, (s.shD >> q.k & 1) + 2 * q.nr);
-                    }
-            }
-            printf(" dd%.3f,%.3f bd%.1f aim%.2f,%.2f lift%.1f,%.1f/%.1f,%.1f/%.3f stam%.1f swOn%d fin%d sg%d,%.1f "
-                   "auto%d,%.3f mf%.1f ws%.3f,%d cl%.3f wb%.3f,%d hop%d,%.1f face%d bi%d bop%d dbx%d fth%d rf%.2f,%.2f "
-                   "sf%d,%.3f,%.3f\n",
-                   s.ddx, s.ddy, s.bdx, s.aimx, s.aimy, s.clx, s.cly, s.llx, s.lly, s.lT, s.stam, s.swOn, s.fin, s.sgP,
-                   s.sgx, s.autoJ, s.autoT, s.maxFall, s.wsT, s.wsDir, s.cnm, s.wbT, s.wbDir, s.hopW, s.hopS, s.face,
-                   s.bi, s.bop, s.dbx, s.fth, s.rfT[0], s.rfT[1], s.sfN, s.sfT, s.sfL);
-        };
-        ex9(n.s);
-        for (auto &z : expandK(in)) {
-            In i = toInK(z, pm);
-            m2.step(n.s, i);
-            pm = kmask(z);
-            auto &s = n.s;
-            struct Ex {
-                decltype(ex9) &f;
-                const S &s;
-                ~Ex() { f(s); }
-            } ex8{ex9, s};
-            printf("%d %.4f %.4f %.3f %.3f st%d d%d duck%d og%d 出%d死%d coph%d cow%.3f dcd%.3f datk%.3f jb%.3f "
-                   "fmT%.3f,%d w%.1f,%.1f mv%d wr%.3f,%.1f gr%.3f vT%.3f hd%d wt%d\n",
-                   s.igt, s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.dashes, s.duck, s.og, s.exit, s.dead, s.coph,
-                   s.cow, s.dcd, s.datk, s.jb, s.fmT, s.fmx, s.wx, s.wy, s.moveX, s.wrT, s.wr, s.grace, s.varT, s.hold,
-                   0);
-            if (s.dead || s.exit)
-                break;
-        }
-        return 0;
-    }
-    // 连间搜索的起点（roots 里一行一个）：和窗口起点装得一样（撞碎的块、出口块、冷却中的水晶、风、手里的东西、门、怪），只是人换成它自己的，早 L 帧进房
-    auto rootN = [&](const std::string &l) {
-        JV d = jparse(l);
-        const JV &p9 = *d.get("player");
-        Node q;
-        initWorld(q.s, W);
-        loadPlayer(q.s, p9);
-        fixBoost(q.s, W);
-        bs9(q.s, bso, true, p9);
-        if (auto z = get("wnd")) {
-            q.s.wx = (float)z->a[0].n;
-            q.s.wy = (float)z->a[1].n;
-            q.s.wto = (float)z->a[2].n;
-            q.s.wyt = (float)z->a[3].n;
-        }
-        heldState(q.s, W, get, 1);
-        seekState(q.s, W, get, 1);
-        const int L = (int)d["lead"].n;
-        q.s.hot = n0.s.hot;
-        q.s.igt = q.s.t0 = -L;
-        q.pj = n0.pj;
-        rootState(q.s, W, get, d, L);
-        LSim(W).spRoot(q.s);
-        return q;
-    };
-    if (get("traces")) {
-        Node n8 = n0;
-        if (auto rf = get("roots")) {
-            std::ifstream in(rf->s);
-            std::string l;
-            std::getline(in, l);
-            n8 = rootN(l);
-        }
-        if (heldTraces(W, get, n8, a ? kmask(k[a - 1]) : 0))
-            return 0;
-    }
     if (int sh = (int)F("spsh", 0); sh && W.spx.n) {
         spLoad(W, *get("sp"), sh, (int)F("bs0", 0));
         LSim(W).spInit(n0.s);
         if (H.n.size())
             H.n[0].s = n0.s;
     }  // 修补用：前面早了 sh 帧，圆刺的节拍按早 sh 帧的时钟算
-    if (F("spdump", 0)) {  // 对拍用：每帧的镜头和每颗圆刺的两位，人类那一遍（H）或 trace 给的按键
-        auto pr = [&](const S &s) {
-            printf("%d %.4f %.4f %.9g %.9g %d ", s.igt, s.x + s.rx, s.y + s.ry, s.cmx, s.cmy,
-                   s.dead   ? 1
-                   : s.exit ? 2
-                            : 0);
-            for (int i = 0; i < W.spx.n; i++)
-                putchar('0' + (int)(s.sqv[i >> 6] >> (i & 63) & 1) + 2 * (int)(s.sqc[i >> 6] >> (i & 63) & 1));
-            printf(" %d %d %d\n", s.x, s.y, s.st);
-        };
-        printf("n %d bad %d ok %d", W.spx.n, H.bad, (int)H.ok);
-        for (int i = 0; i < W.spx.n; i++)
-            printf(" %d", W.spx.id[i]);
-        printf("\n");
-        if (auto q = get("trace")) {
-            std::vector<std::string> in;
-            for (auto &z : q->a)
-                in.push_back(z.s);
-            Node n = n0;
-            if (H.n.empty())
-                return 3;
-            LSim m(W);
-            unsigned pm = a ? kmask(k[a - 1]) : 0;
-            S last = n.s;
-            for (auto &z : expandK(in)) {
-                m.step(n.s, toInK(z, pm));
-                pm = kmask(z);
-                if (n.s.igt != last.igt)
-                    pr(last);
-                last = n.s;
-                if (n.s.dead || n.s.exit)
-                    break;
-            }
-            pr(last);
-        } else
-            for (auto &z : H.n)
-                pr(z.s);
-        return 0;
-    }
     if (casT9.size())
         fprintf(stderr, "节拍块逐帧对：%d 帧，对不上 %d，表 %zu 行\n", (int)H.n.size(), casE9, casT9.size());
     int minp = (int)F("minp", 1 << 30), good = 0;
@@ -2088,6 +1911,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         const S &s = n.s;
         if (!s.exit)
             return 0;
+        if (W.expectedRoom >= 0 && s.exitRoom >= 0 && s.exitRoom != W.expectedRoom) return -1;
         if (s.exit != want || !exitwin || good || s.igt > tgt)
             return -1;
         uint64_t h = 3;
@@ -2113,7 +1937,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     std::vector<MG> mg;
     std::unordered_set<uint64_t> mseen;
-    int gains = planner ? (int)std::clamp(F("gains", 3), 1., 32.) : 3;
+    int gains = int(F("gains", 3));
     uint64_t continuationSteps = 0;
     std::vector<std::vector<std::pair<float, uint32_t>>> mv(gains);
     std::vector<char> isT(hp.size() + 1, 0);
@@ -2206,104 +2030,6 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     size_t lastn = 0, mxn = 0;
     float budget = F("sec", 1e9);
     int stopT = 0;
-    // 追踪一条已知解：每一层看它还在不在束里、排第几
-    std::vector<Node> tr;
-    if (auto q = get("trace")) {
-        std::vector<std::string> in;
-        for (auto &z : q->a)
-            in.push_back(z.s);
-        Keys kk = expandK(in);
-        Node n = n0;
-        if (auto rf = get("roots")) {
-            std::ifstream in2(rf->s);
-            std::string l;
-            if (std::getline(in2, l))
-                n = rootN(l);
-        }
-        LSim m(W);
-        unsigned pm = a ? kmask(k[a - 1]) : 0;
-        for (auto &z : kk) {
-            In i = toInK(z, pm);
-            int g0 = n.s.igt;
-            m.step(n.s, i);
-            n.pj = i.jc;
-            pm = kmask(z);
-            if (n.s.igt == g0) {
-                if (!tr.empty())
-                    tr.back() = n;
-                continue;
-            }
-            tr.push_back(n);
-            if (n.s.dead || n.s.exit)
-                break;
-        }
-    }
-    if (F("path", 0)) {
-        for (auto &q : tr)
-            printf("%d %.4f %.4f %.3f %.3f st%d d%d duck%d og%d 出%d死%d\n", q.s.igt, q.s.x + q.s.rx, q.s.y + q.s.ry,
-                   q.s.vx, q.s.vy, q.s.st, q.s.dashes, q.s.duck, q.s.og, q.s.exit, q.s.dead);
-        return 0;
-    }
-    auto trace = [&](int t, Beam &f) {
-        if (t >= (int)tr.size())
-            return;
-        const Node &q = tr[t];
-        uint64_t cc = c.cell(q), ex = exact(q);
-        int same = 0, hit = 0;
-        float sc = mode == 2 ? c.score2(q) : c.score(q), mn = 1e9, bc = -1e9;
-        size_t rk = 0;
-        for (size_t i9 = 0; i9 < f.size(); i9++) {
-            const Node &z = f[i9];
-            float s = mode == 2 ? c.score2(z) : c.score(z);
-            mn = std::min(mn, s);
-            rk += s > sc;
-            if (c.cell(z) == cc) {
-                same++;
-                bc = std::max(bc, s);
-            }
-            if (exact(z) == ex)
-                hit++;
-        }
-        float nd = 1e9;
-        size_t ni = 0;
-        for (size_t i = 0; i < f.size(); i++) {
-            auto &z = f[i].s;
-            if (z.st != q.s.st || z.dashes != q.s.dashes || z.duck != q.s.duck || z.exit != q.s.exit)
-                continue;
-            float d = std::fabs(z.x + z.rx - q.s.x - q.s.rx) + std::fabs(z.y + z.ry - q.s.y - q.s.ry) +
-                      std::fabs(z.vx - q.s.vx) / 10.83f + std::fabs(z.vy - q.s.vy) / 15 +
-                      (z.wrT > 0 != q.s.wrT > 0) * .5f + std::fabs(z.varT - q.s.varT) * 10 +
-                      std::fabs(std::max(0.f, z.dcd) - std::max(0.f, q.s.dcd)) * 10;
-            if (d < nd) {
-                nd = d;
-                ni = i;
-            }
-        }
-        fprintf(stderr,
-                "t %d 解 x %.3f y %.3f v %.1f %.1f st%d d%d 死%d | 分 %.2f 名次 %zu/%zu 门槛 %.2f 同格 %d(最好 %.2f) "
-                "同态 %d 剪%d 最近 %.3f(分 %.2f)\n",
-                t + 1, q.s.x + q.s.rx, q.s.y + q.s.ry, q.s.vx, q.s.vy, q.s.st, q.s.dashes, q.s.dead, sc, rk, f.size(),
-                mn, same, bc, hit, (int)c.prune(q), nd,
-                f.empty() ? 0.f : (mode == 2 ? c.score2(f[ni]) : c.score(f[ni])));
-        if (hit == 0 && same > 0) {
-            auto pr = [&](const char *nm, const S &a) {
-                fprintf(stderr,
-                        "      %s x%.4f y%.4f v%.2f,%.2f dcd%.3f drcd%.3f datk%.3f dd(%.2f,%.2f) varT%.3f varS%.1f "
-                        "autoJ%d autoT%.3f grace%.3f wrT%.3f wr%.1f wbT%.3f wbD%d fmT%.3f fmx%d hopW%d hopS%.1f "
-                        "nwT%.3f lT%.3f ll(%.1f,%.1f) stam%.3f maxF%.1f wsT%.3f wsD%d face%d moveX%d wasOg%d jb%.3f "
-                        "cm%.2f,%.2f hot%d fbB%d,%d,%d minH%.2f dj%d wbg%d\n",
-                        nm, a.x + a.rx, a.y + a.ry, a.vx, a.vy, a.dcd, a.drcd, a.datk, a.ddx, a.ddy, a.varT, a.varS,
-                        a.autoJ, a.autoT, a.grace, a.wrT, a.wr, a.wbT, a.wbDir, a.fmT, a.fmx, a.hopW, a.hopS, a.nwT,
-                        a.lT, a.llx, a.lly, a.stam, a.maxFall, a.wsT, a.wsDir, a.face, a.moveX, a.wasOg, a.jb, a.cmT[0],
-                        a.cmT[1], a.hot, a.fbB[0], a.fbB[1], a.fbB[2], a.minHold, a.dj, a.wbg);
-            };
-            pr("解", q.s);
-            int k9 = 0;
-            for (size_t i9 = 0; i9 < f.size(); i9++)
-                if (c.cell(f[i9]) == cc && k9++ < 4)
-                    pr("束", f[i9].s);
-        }
-    };
     // 合并以后照抄人类后文，先在模型里走到窗口末尾（遇到暂停就停）：半路死的（多半是拍子错开、圆刺已经生效）排到最后、只留几个。tc=0 关掉
     static const int TF9 = getenv("TF") ? atoi(getenv("TF")) : 16;
     std::vector<int> ki;
@@ -2313,13 +2039,22 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         for (int t = 1; t <= N; t++)
             ki[t] = ki[t - 1] + (a == 0 && t == 1 ? std::max(1, kc[t]) : kc[t]);
     }
+    // A pause at tau has already been consumed. Stop immediately before the
+    // first strictly later pause, regardless of the candidate's own lead.
+    const int tailEnd = int(H.n.size()) - 1;
+    std::vector<int> beforePause;
+    if (!ki.empty() && !W.pz.empty() && tailEnd > 0) {
+        beforePause.resize(tailEnd);
+        int end = tailEnd;
+        for (int t = tailEnd; t > 0; --t) {
+            if (t < int(W.pz.size()) && W.pz[t]) end = t - 1;
+            beforePause[t - 1] = end;
+        }
+    }
     auto tailOK = [&](const Node &n, int tau) -> bool {
-        int e9 = (int)H.n.size() - 1;
-        if (ki.empty() || tau >= e9)
+        if (ki.empty() || tau >= tailEnd)
             return true;
-        for (int t = tau + 1; t < (int)W.pz.size() && t <= e9; t++)
-            if (W.pz[t])
-                e9 = t - 1;
+        const int e9 = beforePause.empty() ? tailEnd : beforePause[tau];
         Node q = n;
         LSim m(W);
         int i = ki[tau], last = ki[e9];
@@ -2362,8 +2097,6 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 int d = std::min<int>(3, z.s.dashes);
                 it->second[d] = std::min(it->second[d], z.s.igt);
             }
-        if (!tr.empty())
-            trace(t, f);
         lastn = f.size();
         mxn = std::max(mxn, lastn);
         stopT = std::max(stopT, t + 1);
@@ -2376,19 +2109,23 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 std::sort(v.begin(), v.end());
                 int got = 0, nd9 = 0, nt9 = 0;
                 for (auto &z : v) {
-                    const S &hh = H.n[std::min<size_t>(f[z.second].s.igt + L, H.n.size() - 1)].s;
+                    // Beam::operator[] unpacks into one reusable scratch node.
+                    // Keep this view only until the next candidate lookup.
+                    const Node &candidate = f[z.second];
+                    const S &s9 = candidate.s;
+                    const int tau = s9.igt + L;
+                    const S &hh = H.n[std::min<size_t>(tau, H.n.size() - 1)].s;
                     if (got >= (hh.st == DASH && hh.coph >= 1 && hh.coph <= 2 ? 3 * MM : MM))
                         break;
-                    if (!mseen.insert(mix(exact(f[z.second], true), L)).second)
+                    if (!mseen.insert(mix(exact(candidate, true), L)).second)
                         continue;
-                    bool ok9 = tailOK(f[z.second], f[z.second].s.igt + L);
+                    bool ok9 = tailOK(candidate, tau);
                     if (!ok9 && ++nd9 > std::max(1, MM / 4)) {
                         if (++nt9 >= 100)
                             break;
                         continue;
                     }
-                    const S &s9 = f[z.second].s;
-                    mg.push_back({f.bk.pin(f.rc[z.second]), s9.igt + L, s9.igt, z.first + (ok9 ? 0.f : 50.f),
+                    mg.push_back({f.bk.pin(f.rc[z.second]), tau, s9.igt, z.first + (ok9 ? 0.f : 50.f),
                                   s9.x + s9.rx, s9.y + s9.ry, s9.vx, s9.vy});
                     got += ok9;
                 }
@@ -2397,73 +2134,20 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         if (q > budget)
             f.clear();
     };
-    // 多个起点：上一间早出房的各种进房状态，一起往前推（igt 从 -早几帧 起，和人类的表对齐）
-    std::vector<Node> roots;
-    int maxL = 0;
-    if (auto rf = get("roots")) {
-        std::ifstream in(rf->s);
-        std::string l;
-        while (std::getline(in, l)) {
-            roots.push_back(rootN(l));
-            maxL = std::max(maxL, -roots.back().s.igt);
-        }
-    } else
-        roots.push_back(n0);
-    c.T = tgt + maxL;
+    std::vector<Node> roots{n0};
+    c.T = tgt;
     Result R;
-    if (planner && (H.n.empty() || roots.empty())) {
+    if (H.n.empty()) {
         fprintf(stderr, "missing reference or search roots for window %d\n", wi);
         return 3;
     }
     route::Lineage lineage;
-    if (planner)
-        route::run(R, W, roots, c, H.n, lead, tgt, F, wi, continuationSteps, lineage);
-    else
-        run(R, W, roots, c);
+    route::run_acebeam(R, W, roots, c, H.n, lead, tgt, F, wi, continuationSteps, lineage);
     std::vector<std::pair<double, size_t>> o;
     for (size_t i = 0; i < R.goals.size(); i++)
         o.push_back({gap(R.s(R.goals[i])) + .25 * oth(R.s(R.goals[i])), i});
     std::sort(o.begin(), o.end());
-    if (F("chain", 0)) {
-        std::vector<std::pair<double, size_t>> A, B, r;
-        for (auto &z : o)
-            (N - R.s(R.goals[z.second]).igt >= 1 ? A : B).push_back(z);
-        size_t n = (size_t)F("n_out", 1500);
-        std::vector<char> used(R.goals.size(), 0);
-        auto put = [&](std::pair<double, size_t> z) {
-            if (!used[z.second]) {
-                used[z.second] = 1;
-                r.push_back(z);
-            }
-        };
-        for (size_t i = 0; i < A.size() && i < n / 3; i++)
-            put(A[i]);
-        std::vector<std::pair<double, size_t>> v;
-        for (auto &z : A) {
-            auto &s = R.s(R.goals[z.second]);
-            v.push_back({-(N - s.igt) * 1000. - sg * (vert ? s.vy : s.vx), z.second});
-        }
-        std::sort(v.begin(), v.end());
-        for (size_t i = 0; i < v.size() && i < n / 6; i++)
-            put(v[i]);
-        v.clear();
-        for (auto &z : B) {
-            auto &s = R.s(R.goals[z.second]);
-            v.push_back({-sg * (vert ? s.vy : s.vx) - .5 * sg * (vert ? s.y + s.ry : s.x + s.rx), z.second});
-        }
-        std::sort(v.begin(), v.end());
-        for (size_t i = 0; i < v.size() && i < n / 6; i++)
-            put(v[i]);
-        for (size_t i = 0; i < B.size() && i < n / 6; i++)
-            put(B[i]);
-        uint64_t sd = 12345;
-        for (size_t i = 0; i < n / 6 && o.size(); i++) {
-            sd = mix(sd, i);
-            put(o[sd % o.size()]);
-        }
-        o = r;
-    }
-    const int a9 = a + (get("roots") ? 0 : H.fz);
+    const int a9 = a + H.fz;
     auto outK = [&](int root, const std::vector<Act> &p) {
         Keys q = toKeys(W, roots[root], p, a9 ? kmask(k[a9 - 1]) : 0);
         q.insert(q.begin(), k.begin() + a, k.begin() + a9);
@@ -2491,8 +2175,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     }
     std::sort(mg.begin(), mg.end(), [](const MG &a, const MG &b) { return a.o < b.o; });
     int MO = std::min<int>(mg.size(), (int)F("m_out", 600));
-    if (planner)
-        lineage.report(wi, mg, MO);
+    lineage.report(wi, mg, MO);
     for (int i = 0; i < MO; i++) {
         auto &z = mg[i];
         int root = 0;
@@ -2526,7 +2209,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
 
     return 0;
 }
+#include "ab_policy.hpp"
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--policy")) return ab_policy::run();
     if (argc != 3) {
         fprintf(stderr, "usage: fp job.json output.jsonl\n");
         return 2;

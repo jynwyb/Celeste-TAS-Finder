@@ -63,7 +63,7 @@ static void scoring() {
         assert(map(45, 158, u) <= map(45, 158, u - 1) + .001f);
     auto alt = track[0];
     alt.s.rx = .01f;
-    route::Guide g(w, track, 0, 0);
+    route::AceGuide g(w, track, 0, .68);
     assert(g(alt).align > g(track[0]).align);
     alt.s.igt = -12;
     assert(std::isfinite(g(alt).remaining));
@@ -90,7 +90,7 @@ static void freeze() {
     assert(full.calls == 4 && !a.s.freeze && a.s.igt == 1);
 }
 
-static uint64_t run(int mode, bool feedback, uint64_t steps, int id) {
+static uint64_t run(uint64_t steps, int id) {
     auto w = room();
     w.rms.push_back({160, 0, 160, 184});
     lite::setCP(w);
@@ -101,11 +101,7 @@ static uint64_t run(int mode, bool feedback, uint64_t steps, int id) {
         track.push_back(spawn(w, 128 + 2 * i, 112));
         track.back().s.igt = i;
     }
-    std::map<std::string, double> options{{"planner", double(mode)},
-                                          {"steps", double(steps)},
-                                          {"frontierMiB", 8},
-                                          {"feedBack", double(feedback)},
-                                          {"openShare", .34}};
+    std::map<std::string, double> options{{"steps", double(steps)}, {"frontierMiB", 8}};
     auto get = [&](const char *key, double d) {
         auto it = options.find(key);
         return it == options.end() ? d : it->second;
@@ -127,7 +123,7 @@ static uint64_t run(int mode, bool feedback, uint64_t steps, int id) {
     beam2::Result result;
     route::Lineage lineage;
     uint64_t suffix = 0;
-    route::run(result, w, roots, cfg, track, 1, 22, get, id, suffix, lineage);
+    route::run_acebeam(result, w, roots, cfg, track, 1, 22, get, id, suffix, lineage);
     assert(suffix == 0);
     if (steps >= 10000)
         assert(observed && !result.goals.empty());
@@ -153,12 +149,8 @@ int main() {
     exits();
     scoring();
     freeze();
-    for (int mode = 1; mode <= 3; mode++) {
-        run(mode, true, 2, mode + 10);
-        auto hash = run(mode, true, 24000, mode);
-        if (mode == 3)
-            assert(hash == run(mode, true, 24000, mode + 20));
-    }
-    run(3, false, 24000, 4);
-    std::cout << "route regression checks passed\n";
+    run(2, 0);
+    auto hash = run(24000, 1);
+    assert(hash == run(24000, 2));
+    std::cout << "AceBeam regression checks passed\n";
 }

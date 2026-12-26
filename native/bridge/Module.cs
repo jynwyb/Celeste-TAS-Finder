@@ -52,16 +52,27 @@ public sealed partial class Bridge : EverestModule {
         work = Environment.GetEnvironmentVariable("FINDER_SOCKET_DIR") ?? "";
         if (work.Length == 0 || !Everest.Flags.IsHeadless) return;
         On.Monocle.Engine.Update += Update;
+        On.Monocle.Commands.ExecuteCommand += ExecuteCommand;
         On.Celeste.Level.TransitionRoutine += Transition;
         On.Celeste.Player.Die += Die;
         On.Celeste.PlayerCollider.Check += Check;
     }
     public override void Unload() {
         On.Monocle.Engine.Update -= Update;
+        On.Monocle.Commands.ExecuteCommand -= ExecuteCommand;
         On.Celeste.Level.TransitionRoutine -= Transition;
         On.Celeste.Player.Die -= Die;
         On.Celeste.PlayerCollider.Check -= Check;
         listener?.Dispose();
+    }
+
+    static void ExecuteCommand(On.Monocle.Commands.orig_ExecuteCommand orig, Monocle.Commands self, string command, string[] args) {
+        // Historical Core TAS sets hearts before loading the chapter. On a
+        // cold worker that command is a no-op until a save has been initialized.
+        // Use the game's empty debug slot, not a fixture or the player's save.
+        if (command.Equals("hearts", StringComparison.OrdinalIgnoreCase) && SaveData.Instance == null)
+            SaveData.InitializeDebugMode(false);
+        orig(self, command, args);
     }
 
     static void Update(On.Monocle.Engine.orig_Update orig, Engine engine, GameTime t) {

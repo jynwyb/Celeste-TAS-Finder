@@ -1,23 +1,27 @@
 """自查一份稿子：能不能从章首放到章末，比旧稿快几帧，圈外动没动。
 
 python3 bench/check.py                          每道题都放一遍，看环境对不对
-python3 bench/check.py G09 我的稿子.tas           查一份稿子，按键 JSON 也行
+python3 bench/check.py --baseline-only [题号 …]  只核对旧稿（TAS 和 JSON），不放练习题的新稿
+python3 bench/check.py G09 我的稿子.tas           查一份稿子，按键 JSON 也行（先核对旧稿）
 python3 bench/check.py G09 我的稿子.tas --rooms   另外把两份每间进房的计时并排列出来
 
-按键 JSON 是 {"inputs": ["12,R", "1,R,J,C", …]}，从起点那一帧开始，find.py 出的 改稿.json 就能直接用。
-只要模拟器，不用编译 cpp/fp，也不用跑 prepare.py。环境变量 CELESTE_SIM 指到放模拟器的目录，见仓库首页的"准备"。
+按键 JSON 是 {"inputs": ["12,R", "1,R,J,C", …]}，从起点那一帧开始。
+只要模拟器，不用跑 prepare.py。环境变量 CELESTE_SIM 指到放模拟器的目录，见仓库首页的"准备"。
 """
 
+import argparse
 import json
 import os
 import re
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH.parent / 'finder'))
 import paths
+from benchmark import baseline_mismatches, reference_end, replay_mismatches
 import rules
 import tasfile
 
@@ -59,7 +63,8 @@ class Sim:
         times = [round(t / TICKS) for t in r['times']]
         why = (r.get('deathCauses') or [None])[0]
         stop = [r['stop'], r['detail']]
-        return {'按键': inputs, '房间': rooms, '计时': times[-1], '拍': times, '停在': stop, '死': dead, '死因': why}
+        return {'按键': inputs, '房间': rooms, '计时': times[-1], '拍': times, '停在': stop, '死': dead, '死因': why,
+                'room': r.get('room'), 'terminal': r.get('terminal')}
 
     def close(self):
         self.p.stdin.close()
@@ -94,27 +99,60 @@ def load(path, line):
 
 def last_line(path):
     """稿子末行写的计时。"""
-    return int(re.findall(r'Time: .*\((\d+)\)', path.read_text(encoding='utf-8-sig'))[-1])
+    times = re.findall(r'Time: .*\((\d+)\)', path.read_text(encoding='utf-8-sig'))
+    if not times:
+        raise ValueError(f'{path.name} 没有末行计时')
+    return int(times[-1])
 
 
-def everything():
+def checked_replay(sim, name, path, q, *, historical_clock=None):
+    """核对旧稿；历史新稿只核对计时、终点和是否死亡。"""
+    try:
+        z = sim.play(load(path, q['start_line']))
+    except (OSError, ValueError, KeyError) as exc:
+        print(f'{name} {path.name} 核对失败：{exc}')
+        return None
+    trace = (z['计时'], reference_end(q['chapter'], z['停在'], z), z['死'])
+    errors = (baseline_mismatches(q, *trace, [r[1] for r in z['房间']]) if historical_clock is None
+              else replay_mismatches(*trace, historical_clock, q['end']))
+    for error in errors:
+        print(f'{name} {path.name} 核对失败：{error}')
+    return None if errors else z
+
+
+def everything(names=None, *, baseline_only=False):
+    found = problems()
+    selected = dict.fromkeys(names) if names is not None else found
+    if not selected:
+        print('没有找到题目')
+        return 1
     good = True
-    for name, d in problems().items():
+    for name in selected:
+        d = found[name]
         q = read(d / 'problem.json')
-        sim = Sim(q['start'])
-        line = f"{name} {q['chapter']} {'、'.join(q['rooms'])}：旧稿 {q['clock']}"
-        for which in ('旧稿', '新稿'):
-            if not (d / f'{which}.tas').exists():
-                continue
-            want = q['clock'] + last_line(d / f'{which}.tas') - last_line(d / '旧稿.tas')
-            for kind in ('tas', 'json'):
-                z = sim.play(load(d / f'{which}.{kind}', q['start_line']))
-                good &= z['计时'] == want and z['停在'] == q['end'] and z['死'] is None
-            if which == '新稿':
-                line += f"，新稿 {z['计时']}，快 {q['clock'] - z['计时']} 帧"
-        sim.close()
+        with closing(Sim(q['start'])) as sim:
+            old_ok = True
+            for filename in (q['old_tas'], q['old_inputs']):
+                old_ok &= checked_replay(sim, name, d / filename, q) is not None
+            good &= old_ok
+            line = f"{name} {q['chapter']} {'、'.join(q['rooms'])}："
+            line += f"旧稿 {q['clock']} 核对通过" if old_ok else '旧稿核对失败'
+
+            new_tas = d / '新稿.tas'
+            if not baseline_only and new_tas.exists():
+                try:
+                    want = q['clock'] + last_line(new_tas) - last_line(d / q['old_tas'])
+                except (OSError, ValueError) as exc:
+                    print(f'{name} 新稿计时无法核对：{exc}')
+                    new_ok = False
+                else:
+                    new_ok = True
+                    for path in (new_tas, d / '新稿.json'):
+                        new_ok &= checked_replay(sim, name, path, q, historical_clock=want) is not None
+                good &= new_ok
+                line += f"，新稿 {want}，快 {q['clock'] - want} 帧" if new_ok else '，新稿核对失败'
         print(line)
-    print('全部放到了章末，计时都对' if good else '有对不上的，看看模拟器、地图和起点快照是不是配套的')
+    print('全部核对通过' if good else '有对不上的，看看模拟器、地图和起点快照是不是配套的')
     return 0 if good else 1
 
 
@@ -130,16 +168,18 @@ def side_by_side(old, new):
             print(f'{r[1]}\t-\t{enter(new, i)}\t-')
 
 
-def one(name, path):
+def one(name, path, *, rooms=False):
     d = problems()[name]
     q = read(d / 'problem.json')
-    sim = Sim(q['start'])
-    old = sim.play(load(d / q['old_inputs'], q['start_line']))
-    new = sim.play(load(path, q['start_line']))
-    sim.close()
-    if '--rooms' in sys.argv:
+    with closing(Sim(q['start'])) as sim:
+        old = checked_replay(sim, name, d / q['old_inputs'], q)
+        if old is None:
+            print('旧稿核对失败，未播放候选稿')
+            return 1
+        new = sim.play(load(path, q['start_line']))
+    if rooms:
         side_by_side(old, new)
-    if new['停在'] != old['停在'] or new['死'] is not None:
+    if reference_end(q['chapter'], new['停在'], new) != q['end'] or new['死'] is not None:
         at = len(new['拍']) if new['死'] is None else new['死']
         begin, room, entered = new['房间'][-1]
         since = at - (begin if entered is None else entered)
@@ -158,8 +198,26 @@ def one(name, path):
     return 1 if bad else 0
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--baseline-only', action='store_true')
+    parser.add_argument('--rooms', action='store_true')
+    parser.add_argument('args', nargs='*', metavar='题号或稿子')
+    opts = parser.parse_args(argv)
+    if opts.baseline_only:
+        if opts.rooms:
+            parser.error('--rooms 只用于检查一份候选稿')
+        found = problems()
+        unknown = [name for name in opts.args if name not in found]
+        if unknown:
+            parser.error(f"未知题号：{'、'.join(unknown)}")
+        return everything(opts.args or None, baseline_only=True)
+    if not opts.args and not opts.rooms:
+        return everything()
+    if len(opts.args) != 2 or opts.args[0] not in problems():
+        parser.error('请指定题号和候选稿路径')
+    return one(*opts.args, rooms=opts.rooms)
+
+
 if __name__ == '__main__':
-    given = [a for a in sys.argv[1:] if not a.startswith('--')]
-    if given and (len(given) != 2 or given[0] not in problems()):
-        sys.exit(__doc__)
-    sys.exit(one(*given) if given else everything())
+    sys.exit(main())

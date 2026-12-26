@@ -8,14 +8,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT/'native'), str(ROOT/'finder'), str(ROOT/'research')]
+sys.path[:0] = [str(ROOT/'native'), str(ROOT/'finder')]
 
 import cli
 import core
-import evidence
 import paths
-import review
-import tas
 import tasfile
 
 
@@ -72,55 +69,3 @@ class Checkpoints(unittest.TestCase):
         self.assertEqual(results[2]['count'],1)
         self.assertEqual(len(results[3]['results']),2)
         self.assertEqual(worker.call_count,2)
-
-
-class Controls(unittest.TestCase):
-    def test_menus_and_dual_bindings(self):
-        for source, expected in [('1,R,J,C',{'R','J'}),('1,C',{'O'}),('1,Y,B',{'C'}),
-                                 ('1,X,T,B',{'X'}),('1,P,N,T',{'S','N'}),('1',set())]:
-            with self.subTest(source=source):
-                self.assertEqual(set(review.physical(source)),expected)
-        with self.assertRaises(ValueError):
-            review.physical('1,B')
-
-    def test_analog_uses_source_angle_or_fails(self):
-        token=tas.stick_token(107.83,mode='Precise')
-        frame='1,'+token
-        self.assertEqual(review.raw_keys(frame, {token:['F','107.83']}),'F,107.83')
-        with self.assertRaisesRegex(ValueError,'angle'):
-            review.raw_keys(frame,{})
-
-    def test_edit_inside_run_keeps_prefix_and_trailing_lines(self):
-        original=core.expand(['5,R','1,K'])
-        after=core.expand(['2,R','1,L,J,C','1,R','1,K'])
-        doc={'locations':[(1,x) for x in range(5)]+[(2,0)]}
-        edit={'原稿下标':[2,4], '旧按键':['2,R'],'新按键':['1,L,J,C']}
-        flat=['5,R','1,K']
-        result=review.render(flat,doc,original,after,[edit])
-        self.assertEqual([s.strip() for s in result],['2,R','1,J,L','1,R','1,K'])
-        with self.assertRaises(ValueError):
-            review.render(flat,doc,original,after,[edit,edit])
-        with self.assertRaises(ValueError):
-            review.render(flat,doc,original,after,[dict(edit,旧按键=['2,L'])])
-
-
-class Acceptance(unittest.TestCase):
-    def test_integer_game_time(self):
-        self.assertEqual(review.timing(15846*core.T),'4:29.382(15846)')
-        self.assertEqual(evidence.clock(16048*core.T),dict(time='4:32.816',frames=16048))
-        with self.assertRaises(ValueError):
-            review.timing(core.T+1)
-
-    def test_both_clocks_and_route_are_required(self):
-        def fact(chapter, file, room='finish', event='heart'):
-            return {'chapterTime':{'frames':chapter},'fileTime':{'frames':file},
-                    'events':[[chapter,event,'heart']],'room':room,'stop':'cutscene','detail':'heart'}
-        base=fact(21,35)
-        self.assertEqual(evidence.compare(base,fact(20,35)),dict(chapterTime=1,fileTime=0))
-        for row in [fact(21,35),fact(20,36),fact(22,34),fact(20,35,'other'),fact(20,35,event='exit')]:
-            with self.subTest(row=row), self.assertRaises(ValueError):
-                evidence.compare(base,row)
-
-
-if __name__=='__main__':
-    unittest.main()

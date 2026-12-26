@@ -189,36 +189,6 @@ inline void seekState(S &s, const World &W, const G &get, int k) {
         s.sk9.tr = t;
     }
 }
-// 连间搜索的起点（上一间早 L 帧出房）自己的那两样，别的和窗口起点一样装（fp.cpp 的 rootN）：关卡时钟早 L 帧；西奥用起点自己带的（theo），没带就用人类那一遍的
-template <class G>
-inline void rootState(S &s, const World &W, const G &get, const JV &d, int L) {
-    if (W.skN)
-        s.sk9.ta = W.spx.nt > 0 && L <= W.spx.pad ? W.spx.tc[W.spx.pad - L] : s.sk9.ta - L * 0.0166667f;
-    auto z = d.get("theo");
-    if (!z)
-        z = get("tha");
-    if (z && z->a.size() > 14) {
-        auto v = [&](int i) {
-            return (float)z->a[i].num();
-        };
-        s.th = true;
-        s.hold = v(0) != 0;
-        s.tx = v(1);
-        s.ty = v(2);
-        s.tvx = v(3);
-        s.tvy = v(4);
-        s.tcT = v(5);
-        s.tnog = v(6);
-        s.trx = v(7);
-        s.try_ = v(8);
-        s.tplx = v(9);
-        s.tply = v(10);
-        s.tllx = v(11);
-        s.tlly = v(12);
-        s.tlT = v(13);
-        s.tgT = v(14);
-    }
-}
 // 对拍用：自己算的每只怪和人类那一遍录的比，第一处不一样打印出来
 inline bool skCheck(const S &s, const World &W) {
     if (W.skT.empty())

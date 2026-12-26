@@ -74,9 +74,8 @@ def main():
     p.add_argument('--refs', required=True, type=Path, help='CelesteTAS-EverestInterop/lib-stripped')
     p.add_argument('--tas-mod', required=True, type=Path, help='CelesteTAS 3.47.1 zip')
     p.add_argument('--speedrun-tool', required=True, type=Path, help='SpeedrunTool 3.29.7 zip')
+    p.add_argument('--rootfs', type=Path, help='Unpacked headless Everest root filesystem used by native/sandbox.sh')
     a = p.parse_args()
-    if not shutil.which('docker'):
-        p.error('Docker is required')
     if not (SIM / 'sdk/dotnet').exists() and not shutil.which('dotnet'):
         p.error('.NET 8 SDK is required')
     SIM.mkdir(exist_ok=True)
@@ -90,6 +89,18 @@ def main():
                 dst = SIM / src.relative_to(tmp)
                 dst.parent.mkdir(exist_ok=True)
                 os.replace(src, dst)
+    if a.rootfs:
+        rootfs = a.rootfs.resolve()
+        if not (rootfs / 'home/ubuntu/celeste/Celeste').is_file():
+            p.error(f'{rootfs} is not an unpacked headless Everest root filesystem')
+        link = SIM / 'rootfs'
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
+            p.error(f'{link} exists and is not a symbolic link; remove it or pass it as --rootfs')
+        link.symlink_to(rootfs)
+    elif not (SIM / 'rootfs').exists() and not os.environ.get('FINDER_ROOTFS'):
+        print('Warning: no runtime root filesystem; pass --rootfs or set FINDER_ROOTFS.', file=sys.stderr)
     subprocess.run([HERE / 'build.sh'], check=True)
     print('Installed. Next run sim/dist/celeste-sim starts <TAS directory>.')
 

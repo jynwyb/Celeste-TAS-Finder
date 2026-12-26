@@ -1,10 +1,10 @@
 """Share headless games between short-lived Finder clients. One transaction per lease."""
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import time
@@ -12,7 +12,6 @@ import time
 HERE = Path(__file__).resolve().parent
 SIM = HERE.parent/'sim'
 RUN = SIM/'run'
-INSTANCE = hashlib.sha256(os.fsencode(SIM)).hexdigest()[:12]
 LANES = int(os.environ.get('FINDER_WORKERS', '1'))
 PIN = os.getenv('FINDER_LANE')
 if PIN is not None and not (PIN.isdecimal() and 0 <= int(PIN) < 16):
@@ -23,10 +22,27 @@ if not 1 <= LANES <= 16:
 
 
 def shutdown(lane):
-    subprocess.run(['docker', '--host=unix:///var/run/docker.sock', 'rm', '-f',
-                    f'finder-native-{INSTANCE}-{lane}'], timeout=40,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    (RUN/str(lane)/'rpc').unlink(missing_ok=True)
+    # The game is a host process group started by launch()/worker.sh. Its leader
+    # is `unshare`; the rootfs, /boot and /bridge bind mounts live only in its
+    # private mount namespace and disappear with it.
+    directory = RUN/str(lane)
+    pidfile = directory/'pid'
+    try:
+        pid = int(pidfile.read_text())
+    except (OSError, ValueError):
+        pid = None
+    if pid:
+        try:
+            cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
+        except OSError:
+            cmdline = b''
+        if b'unshare' in cmdline:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    pidfile.unlink(missing_ok=True)
+    (directory/'rpc').unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
@@ -54,11 +70,12 @@ def launch(lane, directory, start):
         logfile.replace(directory/'previous.log')
     with logfile.open('wb') as log:
         proc = subprocess.Popen([HERE/'worker.sh', str(lane), start],
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                                env=dict(os.environ, FINDER_INSTANCE=INSTANCE))
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    (directory/'pid').write_text(str(proc.pid))
     deadline = time.monotonic()+TIMEOUT
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            (directory/'pid').unlink(missing_ok=True)
             raise RuntimeError(f'Game exited during start. See {logfile}')
         if (directory/'rpc').exists() and os.access(directory/'rpc',os.W_OK):
             return
@@ -70,6 +87,13 @@ def launch(lane, directory, start):
 def call(payload):
     with lease() as (lane,directory):
         rpc = directory/'rpc'
+        pidfile = directory/'pid'
+        if rpc.exists() and pidfile.exists():
+            # A running game keeps its loaded mods even after a rebuild.
+            started = pidfile.stat().st_mtime_ns
+            mods = (SIM/'mods'/f'{name}.zip' for name in ('FinderBridge', 'CelesteTAS', 'SpeedrunTool'))
+            if any(mod.exists() and mod.stat().st_mtime_ns > started for mod in mods):
+                shutdown(lane)
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(TIMEOUT)
             try:

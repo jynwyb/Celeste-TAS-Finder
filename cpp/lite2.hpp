@@ -651,9 +651,11 @@ struct World {
         if (auto flag = M.get("disableDownTransition"))
             exitD = !(flag->t == JV::BOOL ? flag->b : flag->n != 0);
         for (auto &r : d["rooms"].a)
-            if (&r != me)
+            if (&r != me) {
+                destinations.push_back(r["name"].s);
                 rms.push_back({(float)num(r, "x", 0), (float)num(r, "y", 0), (float)num(r, "width", 0),
                                (float)num(r, "height", 0)});
+            }
         if (auto wp = M.get("windPattern")) {
             std::string z = wp->s;
             if (z == "Up") {
@@ -1067,12 +1069,22 @@ struct World {
     }
     std::vector<R> rms;
     float playBottom() const { return bb - bt == 184 ? bb - 4 : bb; }
-    bool can(float x, float y) const {
-        for (auto &r : rms)
-            if (x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h)
-                return true;
-        return false;
-    }  // 别的房间
+    std::vector<std::string> destinations;
+    int expectedRoom = -1;
+    // Geometric trigger at the actual exit probe, not the player's next frame.
+    // Prefer the requested neighbour in overlaps; native replay is authoritative.
+    int trigger(float x, float y) const {
+        int first = -1;
+        for (size_t i = 0; i < rms.size(); ++i) {
+            const auto &r = rms[i];
+            if (x >= r.x && y >= r.y && x < r.x+r.w && y < r.y+r.h) {
+                if (expectedRoom < 0 || int(i) == expectedRoom) return int(i);
+                if (first < 0) first = int(i);
+            }
+        }
+        return first;
+    }
+    bool can(float x, float y) const { return trigger(x,y) >= 0; }
     static bool spinHit(float sx, float sy, float x, float y, float w, float h) {
         return hit(x, y, w, h, sx - 8, sy - 3, 16, 4) || cirHit(sx, sy, x, y, w, h);
     }
@@ -1198,6 +1210,7 @@ struct S {
     float clx = 0, cly = 0, llx = 0, lly = 0, lT = 0, jb = 0, xb = 0, zb = 0;
     int8_t freeze = 0;
     bool dead = 0;
+    int exitRoom = -1; // World::destinations index, only valid on geometric exits
     int8_t exit = 0;  // exit 1R 2L 3U 4D
     // 拿着的东西
     bool hold = 0;
@@ -6120,7 +6133,7 @@ struct LSim {
             s.x = c->x + 4;
             s.vx = 0;
         } else if (s.x - 4 < W.bl) {
-            if (W.exitL && in && W.can(cx - 8, cy)) {
+            if (W.exitL && in && (s.exitRoom = W.trigger(cx - 8, cy)) >= 0) {
                 s.exit = 2;
                 return;
             }
@@ -6133,7 +6146,7 @@ struct LSim {
             s.x = c->x + 316;
             s.vx = 0;
         } else if (s.x + 4 > W.br) {
-            if (W.exitR && in && W.can(cx + 8, cy)) {
+            if (W.exitR && in && (s.exitRoom = W.trigger(cx + 8, cy)) >= 0) {
                 s.exit = 1;
                 return;
             }
@@ -6141,7 +6154,7 @@ struct LSim {
             s.vx = 0;
         }
         if (cy < W.bt) {
-            if (W.exitU && W.can(s.x, cy - 12)) {
+            if (W.exitU && (s.exitRoom = W.trigger(s.x, cy - 12)) >= 0) {
                 s.exit = 3;
                 return;
             }
@@ -6150,7 +6163,7 @@ struct LSim {
                 s.vy = 0;
             }
         }
-        if (s.y > bottom && W.exitD && W.can(s.x, s.y - ph(s) / 2.f + 12)) {
+        if (s.y > bottom && W.exitD && (s.exitRoom = W.trigger(s.x, s.y - ph(s) / 2.f + 12)) >= 0) {
             if (!sol(s, s.x, s.y + 4))
                 s.exit = 4;
         } else if (s.y - ph(s) > bottom + 4)
@@ -7942,6 +7955,11 @@ struct LSim {
             s.freeze--;
             return;
         }
+        advance(s);
+    }
+    // Input buffers and DT tick even during hit-stop. Keep the frozen path
+    // small; only advancing game time enters the player/entity update below.
+    void advance(S &s) const {
         if (!W.pz.empty() && s.igt + 1 >= 0 && s.igt + 1 < (int)W.pz.size() && W.pz[s.igt + 1]) {
             if (W.pz[s.igt + 1] == 2)
                 setState(s, NORMAL);

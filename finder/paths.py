@@ -19,7 +19,7 @@ DATA = os.environ.get(
 )  # prepare.py 生成的：章.json（按键）、章.map（地图）、tas/（展开的稿子）
 WORK = os.environ.get('FINDER_WORK', os.path.join(ROOT, 'work'))  # 缓存，删了会重新算
 FP = os.environ.get('FPBIN', os.path.join(ROOT, 'cpp', 'fp'))  # 轻量模型程序，编译方法见 README
-CHAPTERS = os.path.join(ROOT, 'chapters.txt')
+CHAPTERS = os.environ.get('FINDER_CHAPTERS', os.path.join(ROOT, 'chapters.txt'))
 os.environ['SIMC_EXE'] = SIM
 os.environ['CELESTE_SIM_MAPS'] = MAPS  # cpp/fp 自己也会开模拟器，从这两个变量找
 for _d in (DATA, WORK, WORK + '/ext'):

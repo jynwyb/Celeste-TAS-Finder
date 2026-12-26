@@ -110,6 +110,74 @@ struct Lay {
             cp((char *)d + r[i].at, (const char *)s + r[i].at, r[i].n);
     }
 };
+// Siblings often have identical timers, camera and entity state. Share only
+// byte-identical tails, never a quantized state or a chain of deltas. The last
+// live tail is a one-entry cache, not an owner. A miss just costs a full copy.
+struct SharedTail {
+    static constexpr size_t hot = 256;
+    static constexpr uint32_t none = UINT32_MAX;
+    Lay layout;
+    Big data;
+    std::vector<uint32_t> ids, refs;
+    uint32_t last = none, freeHead = none;
+    uint64_t hits = 0;
+
+    void init(const Lay &full, size_t capacity) {
+        if (!full.k || full.r[0].at || full.r[0].n < hot || full.by <= hot)
+            return;
+        for (int i = 0; i < full.k; ++i) {
+            const auto &r = full.r[i];
+            if (r.at + r.n > hot)
+                layout.add(std::max<size_t>(r.at, hot), r.at + r.n);
+        }
+        data.make(capacity * layout.by);
+    }
+    char *at(uint32_t id) const { return data.p + size_t(id) * layout.by; }
+    bool matches(const char *src) const {
+        const char *p = at(last);
+        for (int i = 0; i < layout.k; ++i) {
+            const auto &r = layout.r[i];
+            if (std::memcmp(p, src + r.at, r.n)) return false;
+            p += r.n;
+        }
+        return true;
+    }
+    void store(uint32_t slot, const void *src) {
+        if (slot >= ids.size()) ids.resize(size_t(slot) + 1);
+        if (last != none && matches(static_cast<const char *>(src))) {
+            ++refs[last];
+            ++hits;
+        } else {
+            if (freeHead != none) {
+                last = freeHead;
+                freeHead = refs[last];
+                refs[last] = 1;
+            } else {
+                if ((refs.size() + 1) * layout.by > data.len) {
+                    Big more;
+                    more.make(2 * data.len);
+                    std::memcpy(more.p, data.p, refs.size() * layout.by);
+                    data.swap(more);
+                }
+                last = uint32_t(refs.size());
+                refs.push_back(1);
+            }
+            layout.pack(at(last), src);
+        }
+        ids[slot] = last;
+    }
+    void release(uint32_t slot) {
+        const auto id = ids[slot];
+        if (--refs[id] == 0) {
+            if (last == id) last = none;
+            refs[id] = freeHead;
+            freeHead = id;
+        }
+    }
+    size_t bytes() const {
+        return ids.size() * sizeof(uint32_t) + refs.size() * (layout.by + sizeof(uint32_t));
+    }
+};
 inline void pre64(const void *s, size_t by) {
     for (size_t i = 0; i < by; i += 64)
         _mm_prefetch((const char *)s + i, _MM_HINT_T0);
