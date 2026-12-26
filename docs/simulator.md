@@ -1,6 +1,6 @@
 # 要一个什么样的模拟器
 
-程序和模拟器打交道只有两种方式：一条导出地图的命令，一个常驻进程。接口照下面来，就能换成自己的模拟器。程序的位置在 `finder/paths.py` 里设。
+程序通过地图导出命令和常驻进程读取模拟数据。AB 搜索依赖[原生后端](../native/README.md)，还会检查原生终点和两项计时。路径在 `finder/paths.py` 中配置。
 
 ## 导出地图
 
@@ -64,7 +64,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 | `ok`、`error` | 成没成，没成的原因 |
 | `stop`、`detail` | 为什么停：`done` 按键放完、`death`、`room`、`cutscene`（`detail` 是剧情名，吃心是 `Celeste.HeartGem`）、`save_quit`、`unsupported` |
 | `room` | 停下时在哪间 |
-| `count` | 请求里写了 `rows` 才有：一共放了几帧 |
+| `count` | 原生回放实际消耗的输入数 |
 | `frames` | 每帧一行：`[帧号, x, y, 横速, 竖速, 状态, 冲刺数, 着没着地]` |
 | `events` | `[帧号, 类型, 说明]`：`room` 开始换房、`entered` 进了新房间、`death`、`heart` 吃心、`reenter` 保存退出以后重新进来 |
 | `time`、`times` | 最后的计时、每帧的计时，170000 是一帧。冻结帧不走 |
@@ -75,9 +75,9 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 
 ## 起点快照
 
-程序把快照的路径原样交给模拟器，内容由模拟器自己定。只有两处会直接打开它，换格式的话要跟着改：
+程序把快照的路径原样交给模拟器，内容由模拟器自己定。直接依赖的字段包括以下几项。
 
-- `bench/check.py` 读 `level.room`，就是起点在哪间。
+- `bench/check.py` 和 `finder/refine.py` 读 `level.room`，就是起点在哪间。
 - `ext.py` 读章首那一刻的镜头：`level` 下的 `camera`、`cameraOffset`、`cameraLockMode`、`cameraUpwardMaxY`。读不到就跳过。
 
 另外，`core.py` 会写一种"检查点"当起点用：`{"format": "celeste-sim-checkpoint/1", "inputs": 按键, "base": 快照}`。读入时先从快照把这串按键放完，再从那里接着。

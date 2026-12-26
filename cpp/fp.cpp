@@ -1934,10 +1934,17 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         float o;
         double x, y;
         float vx, vy;
+        bool probe;
     };
     std::vector<MG> mg;
     std::unordered_set<uint64_t> mseen;
     int gains = int(F("gains", 3));
+    const JV *continuation = get("continuation");
+    // The old path may be physically unreachable from an improved entry.
+    // Keep improving approximations at sparse times, and give the native
+    // repair stage the opportunity to bridge the remaining gap.
+    const bool probe = F("probes", 0) != 0;
+    std::vector<float> nearBest(probe ? gains * hp.size() : 0, 1e9f);
     uint64_t continuationSteps = 0;
     std::vector<std::vector<std::pair<float, uint32_t>>> mv(gains);
     std::vector<char> isT(hp.size() + 1, 0);
@@ -2085,8 +2092,18 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 if (tau < 1 || tau >= (int)hp.size() || !isT[tau])
                     continue;
                 float o = off2(n.s, H.n[tau].s);
-                if (o <= mo)
+                if (o <= mo) {
                     mv[L - lead].push_back({o, i});
+                } else if (probe && (tau % 4 == 0 || tau == tailEnd)) {
+                    const auto &s=n.s, &h=H.n[tau].s;
+                    float pos = std::abs(route::x(s)-route::x(h)) + std::abs(route::y(s)-route::y(h));
+                    if (pos > (continuation ? 32.f : 8.f)) continue;
+                    float vel = (std::abs(s.vx-h.vx) + std::abs(s.vy-h.vy))/60.f;
+                    float d = pos + 1.8f*vel + 6.f*(s.st!=h.st) + 8.f*std::max(0,h.dashes-s.dashes)
+                              + 2.f*(s.duck!=h.duck) + .045f*(tailEnd-tau);
+                    if (d < nearBest[(L-lead)*hp.size()+tau])
+                        mv[L-lead].push_back({mo + 1.f + d, i});
+                }
             }
         };  // 新一层每走出来一个就看它和人类再过 L 帧像不像
     c.hook = [&](int t, Beam &f) {
@@ -2117,7 +2134,16 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                     const S &hh = H.n[std::min<size_t>(tau, H.n.size() - 1)].s;
                     if (got >= (hh.st == DASH && hh.coph >= 1 && hh.coph <= 2 ? 3 * MM : MM))
                         break;
-                    if (!mseen.insert(mix(exact(candidate, true), L)).second)
+                    bool approximate = probe && z.first > mo;
+                    if (approximate) {
+                        float &bound=nearBest[(L-lead)*hp.size()+tau];
+                        float distance=z.first-mo-1.f;
+                        if (distance>=bound) continue;
+                        bound=distance*.95f;
+                    }
+                    uint64_t key=mix(exact(candidate, true), L);
+                    if (continuation || approximate) key=mix(key,tau);
+                    if (!mseen.insert(key).second)
                         continue;
                     bool ok9 = tailOK(candidate, tau);
                     if (!ok9 && ++nd9 > std::max(1, MM / 4)) {
@@ -2126,7 +2152,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                         continue;
                     }
                     mg.push_back({f.bk.pin(f.rc[z.second]), tau, s9.igt, z.first + (ok9 ? 0.f : 50.f),
-                                  s9.x + s9.rx, s9.y + s9.ry, s9.vx, s9.vy});
+                                  s9.x + s9.rx, s9.y + s9.ry, s9.vx, s9.vy, approximate});
                     got += ok9;
                 }
                 v.clear();
@@ -2134,6 +2160,31 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         if (q > budget)
             f.clear();
     };
+    // A continuation is a fresh Lite search, calibrated on the intact
+    // reference first. Only the observed player and held keys come from the
+    // alternative prefix. Moving entities are predictions, never injected
+    // into the native game. Every exported input must be replayed from before
+    // the first edit, including the transition itself.
+    unsigned previous = a + H.fz ? kmask(k[a + H.fz - 1]) : 0;
+    if (continuation) {
+        int t = int((*continuation)["offset"].n);
+        if (t < 0 || t >= tgt || t >= int(H.n.size())) {
+            fprintf(stderr, "continuation outside calibrated prefix\n");
+            return 3;
+        }
+        n0 = H.n[t];
+        auto &s = n0.s;
+        s.coph = 0;
+        s.cow = 0;
+        s.freeze = 0;
+        loadPlayer(s, (*continuation)["player"]);
+        if (s.igt != t || s.dead || s.exit || s.freeze || (s.st!=NORMAL && s.st!=CLIMB && s.st!=DASH)) {
+            fprintf(stderr, "invalid continuation state\n");
+            return 3;
+        }
+        previous = kmask((*continuation)["previous"].s);
+        n0.pj = (previous & (3 << 4)) != 0;
+    }
     std::vector<Node> roots{n0};
     c.T = tgt;
     Result R;
@@ -2147,9 +2198,9 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     for (size_t i = 0; i < R.goals.size(); i++)
         o.push_back({gap(R.s(R.goals[i])) + .25 * oth(R.s(R.goals[i])), i});
     std::sort(o.begin(), o.end());
-    const int a9 = a + H.fz;
+    const int a9 = a + (continuation ? 0 : H.fz);
     auto outK = [&](int root, const std::vector<Act> &p) {
-        Keys q = toKeys(W, roots[root], p, a9 ? kmask(k[a9 - 1]) : 0);
+        Keys q = toKeys(W, roots[root], p, previous);
         q.insert(q.begin(), k.begin() + a, k.begin() + a9);
         return q;
     };
@@ -2173,8 +2224,18 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             wi, root, gap(s), oth(s), N - s.igt, s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.dashes, s.duck, fr(s.dcd),
             fr(s.varT), fr(s.wrT), s.wr, s.ddx, s.ddy, inputs_json(compressK(q)).c_str());
     }
-    std::sort(mg.begin(), mg.end(), [](const MG &a, const MG &b) { return a.o < b.o; });
+    std::sort(mg.begin(), mg.end(), [](const MG &a, const MG &b) {
+        if (a.probe != b.probe) return !a.probe;
+        return a.o < b.o;
+    });
     int MO = std::min<int>(mg.size(), (int)F("m_out", 600));
+    if (probe) {
+        auto begin = std::find_if(mg.begin(), mg.end(), [](const MG &z){return z.probe;});
+        int count = std::min<int>(64, mg.end()-begin);
+        MO = std::min<int>(MO, begin-mg.begin());
+        mg.erase(mg.begin()+MO, begin);
+        MO += count;
+    }
     lineage.report(wi, mg, MO);
     for (int i = 0; i < MO; i++) {
         auto &z = mg[i];
@@ -2185,8 +2246,9 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             z9 = anaStr(z9);
         fprintf(
             f,
-            "{\"w\":%d,\"tau\":%d,\"off\":%.4f,\"root\":%d,\"lead\":%d,\"at\":[%.6f,%.6f,%.6f,%.6f],\"inputs\":%s}\n",
-            wi, z.tau, z.o, root, z.tau - z.igt, z.x, z.y, z.vx, z.vy, inputs_json(compressK(q)).c_str());
+            "{\"w\":%d,\"tau\":%d,\"off\":%.4f,\"root\":%d,\"lead\":%d,\"at\":[%.6f,%.6f,%.6f,%.6f],%s\"inputs\":%s}\n",
+            wi, z.tau, z.o, root, z.tau - z.igt, z.x, z.y, z.vx, z.vy, z.probe ? "\"probe\":true," : "",
+            inputs_json(compressK(q)).c_str());
     }
     printf(
         "{\"w\":%d,\"how\":\"%s\",\"good\":%d,\"merge\":%zu,\"moff\":%.3f,\"goals\":%zu,\"dup\":%ld,\"best\":%.4f,"

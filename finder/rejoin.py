@@ -67,7 +67,7 @@ def gap(x, y):
             + 3 * (x[5] != y[5]) + 2 * (x[6] != y[6]) + (x[7] != y[7]))
 
 
-def phase(ref, x, e, move):
+def phase(ref, x, e, move, continued_from=None):
     """Report signed event and fixed-suffix clock differences in IGT frames.
 
     Even a short trace which dies can have a valid, useful earlier event.
@@ -85,6 +85,12 @@ def phase(ref, x, e, move):
         if not (1 <= c <= n and 1 <= r <= len(ref['times'])):
             raise ValueError('bad event boundary')
         diff = (ref['times'][r-1] - ge - x['times'][c-1]) / T
+        # A continuation replays an already earned transition. Do not count
+        # that entry again as a new success for every descendant.
+        if continued_from is not None and r <= continued_from:
+            if r == continued_from and kind == 'entered':
+                p['carry'] = diff
+            continue
         if kind == 'room':
             p['room'] = diff
         if kind == 'entered':
@@ -131,6 +137,29 @@ def anchor_batch(H, ref, pairs, e, hi, radius):
 def scoped(H, keys, lo, hi):
     return (0 <= lo <= hi <= len(H) and len(keys) >= lo + len(H) - hi
             and keys[:lo] == H[:lo] and keys[hi + len(keys)-len(H):] == H[hi:])
+
+
+def align_wait(H, move, p, observed_end, hi, radius):
+    """Recover an early transition lost to an unchanged run of held inputs.
+
+    The ideal splice skips -drift rows just before the matched entry. Slide
+    that splice back into the permitted region only when the resulting input
+    stream is identical. Never remove a command, a tap, or an analog row.
+    """
+    drift = p['drift']
+    if (not (p['entry'] or 0) > 0 or p['ld'] is None or p['ld'] >= p['entry']
+            or drift is None or not -radius <= drift < 0 or p['age'] is None):
+        return None
+    entry = observed_end - p['age'] - move.shift - drift
+    b = min(entry, hi)
+    start = b + drift
+    if not move.b < start < b <= entry <= len(H):
+        return None
+    held = H[start-1]
+    if (held not in ('1','1,L','1,R','1,U','1,D','1,G')
+            or any(row != held for row in H[start:entry])):
+        return None
+    return Move(move.a, b, move.keys + H[move.b:start], 'sync', move.off)
 
 
 def verdict(H, keys, ref, answer, lo, hi, problem=None):

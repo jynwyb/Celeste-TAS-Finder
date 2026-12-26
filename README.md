@@ -1,6 +1,6 @@
 # Celeste TAS Finder · AceBeam (AB)
 
-固定窗口 AB 基线。沿原稿搜索，修补第一处接缝，最后用原生引擎从章首回放两项计时。
+给一份能通关的 TAS，指定允许改动的区间，找出更快的按键。AB 会降低反复死在同一处的窗口优先级，逐段修补后文，必要时进房后继续搜。只接受章首回放无死亡、房间顺序和终点不变、区间外按键不变、章节和文件计时都缩短的结果。
 
 ## 快速开始
 
@@ -23,7 +23,7 @@ python3 finder/refine.py 8B --benchmark bench/practice/G03_8B_c-01/problem.json 
 python3 bench/check.py G03 out/g03/改稿.json --rooms
 ```
 
-`结果.json` 记录实际节省的帧数。没有提速时，`改稿.json` 保留旧稿。再次运行相同搜索命令会从 `refine.sqlite3` 续跑。换算法、起点或预算配置时请用新目录。
+`结果.json` 记录实际节省的帧数。没有提速时，`改稿.json` 保留旧稿。再次运行相同搜索命令会从 `refine.sqlite3` 续跑。换起点、种子或配额时请用新目录。
 
 ## 优化自己的稿子
 
@@ -34,4 +34,5 @@ unset CELESTE_SIM_STARTS
 python3 finder/refine.py 1A --plan data/1A.json --frames 300-600 --min 20 --out out/my-1a
 ```
 
-[搜索入口](finder/refine.py) · [练习题与验收](bench/README.md)
+- [搜索参数与续跑](docs/refine.md) · [练习题与验收](bench/README.md) · [等预算对照结果](docs/ab-benchmark.md)
+- 只支持能无死亡、无存退放到章末的原稿。请勿将 AI 参与生成的改稿提交至人类 TAS 仓库。

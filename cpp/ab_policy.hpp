@@ -11,6 +11,7 @@
 #include <random>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace ab_policy {
 using namespace std;
@@ -46,6 +47,8 @@ template<class Key> vector<int> diversify(vector<int> ids, Key key) {
 Score merit(const JV &r) {
     const auto &p = r["phase"];
     double entry = p["entry"].num();
+    if (p["entry"].isnull() && p.get("carry"))
+        entry = std::min(p["carry"].num(),p["ld"].num());
     return {double(entry > 0), entry, -abs(p["drift"].num()),
             -min(50., p["distance"].isnull() ? 1000. : p["distance"].num()),
             min(3., p["ld"].num()), -r["off"].num()};
@@ -68,7 +71,8 @@ void rank(const string &op, const vector<JV> &rows) {
     }
 }
 
-// Store pivot and bounds once. A repaired descendant may only reuse that interval.
+// Each site is pinned. AB can propose a later site after a native replay
+// has crossed the previous obstacle. The host supplies its new lower bound.
 void parents(const vector<JV> &rows) {
     struct Site { int id, pivot, left, right; double survived; Score score; };
     vector<Site> pool;
@@ -87,24 +91,31 @@ void parents(const vector<JV> &rows) {
         if (!pivot.isnull()) pin(pivot.n);
         if (!r["death"].isnull()) {
             int hazard=int(r["death"].n)-6;
-            if (pivot.isnull() || (r["full"].b && abs(hazard-pivot.n)>12)) pin(max(seam,hazard));
+            pin(max(seam,hazard));
+            // A death often follows a bad takeoff by considerably more than 6 inputs.
+            if (hazard-12 >= seam && hazard < end) pin(hazard-12);
         }
     }
-    auto key=[](const Site &s) {
-        return make_tuple(s.score[0],s.score[1],s.survived,s.score);
+    // Keep several different launch points and clocks. Prefer progress over
+    // nominal lead within each positive/neutral/negative class. Give the
+    // largest lead one slot even if a slower branch got further.
+    auto progress=[&](const Site &s) {
+        const auto &r=rows[s.id];
+        int ahead=s.score[0] ? 2 : s.score[1]<0 ? 0 : 1;
+        double span=min(s.survived,r["end"].n-r["shift"].n);
+        return make_tuple(ahead,span,r["chain"].size(),s.score);
     };
-    stable_sort(pool.begin(),pool.end(),[&](auto &a,auto &b){return key(a)>key(b);});
-    set<tuple<int,int,string>> seen;
+    stable_sort(pool.begin(),pool.end(),[&](auto &a,auto &b){ return progress(a)>progress(b); });
+    set<tuple<int,int,int>> seen;
     vector<Site> keep;
     for (auto &s:pool) {
-        const auto &r=rows[s.id];
-        if (seen.emplace(int(r["first"].n),s.pivot/4,r["kind"].s).second) keep.push_back(s);
+        int pivot=s.pivot-int(rows[s.id]["shift"].n);
+        if (seen.emplace(pivot/6,int(s.score[1]),int(rows[s.id]["first"].n)/8).second)
+            keep.push_back(s);
     }
-    // Reserve a slot for progress even when the entry clock is worse.
     if (keep.size()>4) {
-        keep[3]=*max_element(keep.begin()+3,keep.end(),[](auto &a,auto &b){
-            return tie(a.survived,a.score)<tie(b.survived,b.score);
-        });
+        auto best=max_element(keep.begin(),keep.end(),[](auto &a,auto &b){return a.score<b.score;});
+        if (best>=keep.begin()+4) keep[3]=*best;
         keep.resize(4);
     }
     for (auto &s:keep) emit(array<int,4>{s.id,s.pivot,s.left,s.right});
@@ -168,7 +179,7 @@ void repair(const JV &q, RNG &rng) {
             for (auto [i,v]:patch) d=min(d,abs(i-pivot));
             if (kind!="hold") edges.push_back(int(edits.size()));
             edits.push_back({d+.6*patch.size()+5*random01()+(kind=="hold"?5:0),lane,
-                             string(l.name)+":"+kind,move(patch)});
+                             string(l.name)+":"+kind,std::move(patch)});
         };
         for (int a=1,b;a<end;a=b) {
             int held=value(a);
@@ -199,11 +210,18 @@ void repair(const JV &q, RNG &rng) {
     iota(ids.begin(),ids.end(),0);
     stable_sort(ids.begin(),ids.end(),[&](int a,int b){return edits[a].score<edits[b].score;});
     ids=diversify(ids,[&](int i){return edits[i].lane;});
+    // With four parents a small budget may only sample one edit per parent.
+    // Vary the starting lane and give coupled edits a chance on the first draw.
+    if (!ids.empty()) {
+        auto n=min<size_t>(ids.size(),5);
+        rotate(ids.begin(),ids.begin()+rng()%n,ids.begin()+n);
+    }
+    size_t phase=rng()%4;
     set<map<int,int>> seen;
     size_t next=0;
     for (int miss=0;!ids.empty() && int(seen.size())<limit && miss<64;++miss) {
         vector<int> picks;
-        if (next<ids.size() && seen.size()%4!=3) picks.push_back(ids[next++]);
+        if (next<ids.size() && (seen.size()+phase)%4!=3) picks.push_back(ids[next++]);
         else {
             bool pair=edges.size()>=2 && rng()%2;
             int count=pair?2:2+int(rng()%3);

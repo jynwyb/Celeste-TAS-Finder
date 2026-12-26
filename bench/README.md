@@ -87,6 +87,22 @@ python3 bench/check.py G09 我的稿子.tas --rooms   # 另外列出每间房各
 
 G03 的新稿在圈外也顺手改过几处，不省帧，所以拿它去查会说圈外动了，不用管。
 
+## AB 等预算对照
+
+[对照结果与指标](../docs/ab-benchmark.md) · [搜索参数](../docs/refine.md)
+
+用包含归档提交 `6c7147d` 的完整 Git 仓库，按[首页](../README.md)编译当前程序并安装原生环境。以下命令只搜索十道练习题的旧稿。每次实验使用新目录。
+
+```bash
+export FINDER_TIMEOUT=900
+python3 bench/native_starts.py --out sim/bench-starts G{01..10}
+FINDER_WORKERS=16 python3 bench/compare_ab.py --ablations --out out/ab-compare
+```
+
+默认只比归档和当前 AB。加 `--ablations` 会额外测试三组功能开关。归档只在临时目录中编译，复用同一套地图与原生回放。源码压缩包没有 Git 历史，可用 `--arm ab` 单测当前版本。机器内存有限时可调低 `FINDER_WORKERS` 和 `--threads`，保留批大小以维持调度顺序。
+
+每组每题默认 12 批，每批 16 次试验，每次最多 25 万步。程序核对逐次预算、窗口布局与最终稿，结果写入 `paired.csv`。在原命令中加 `--report-only` 可复验现有数据。
+
 ## 要留意的
 
 - **同一段路的题算一家。** G03、G09、G10 都在 8B 的 b-05 到 c-04 这一段，G04 到 G07 都在 c-06 到 space。拿来调参或训练的时候，留作检验的要整家留出。

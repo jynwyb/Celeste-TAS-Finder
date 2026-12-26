@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 import planners
 import portfolio
+import continuation
 import refine_worker as worker
 from benchmark import baseline_mismatches, reference_end
 from core import CH, DATA, FP, NATIVE, SIM, Sim, T, ckpt, expand, pack, req, rooms
@@ -38,6 +39,7 @@ def cli(argv=None):
     p.add_argument('--min', type=planners.bounded(float, .001, 100000), default=10, help='每次启动的搜索分钟数（批次边界停）')
     p.add_argument('--rounds', type=planners.bounded(int, 1, 10**9), help='本次最多追加多少批')
     p.add_argument('--seed', type=planners.bounded(int, -10**15, 10**15), default=0)
+    p.add_argument('--no-resync', action='store_true', help='关闭连续相同输入的等待对齐')
     for name, default, low, high, helptext in [
         ('threads', 4, 1, 128, '并发搜索进程上限'), ('batch', 8, 1, 128, '每批窗口数，允许同窗多种子'),
         ('stride', 45, 1, 500, '参考窗间距 IGT'), ('hor', 150, 8, 600, '单窗目标 IGT 长度'),
@@ -45,7 +47,10 @@ def cli(argv=None):
         ('frontier-mib', 128, 8, 8192, '每进程状态池目标 MiB，不是 RSS 上限'),
         ('short', 16, 1, 512, '每窗新导出短测配额'), ('timing', 3, 0, 256, '独立原稿时长扰动配额'),
         ('anchors', 8, 0, 256, '额外接回短测配额'),
-        ('radius', 6, 0, 24, '接回点最大输入偏移'), ('repair', 8, 0, 256, '二次修补短测配额'),
+        ('radius', 6, 0, 24, '接回点最大输入偏移'), ('repair', 8, 0, 256, '每次试验所有修补共用的短测配额'),
+        ('repair-stages', 5, 1, 16, '单条分支允许依次修补的区间数'),
+        ('cross-rooms', 2, 0, 8, '从原生进房状态续搜的最大过房次数，0 关闭'),
+        ('explore-pct', 20, 0, 50, '给偏离原稿的候选预留的短测百分比，0 关闭'),
         ('full', 6, 1, 256, '每窗长测配额'), ('lookahead', 420, 16, 2048, '复制原稿的短测前视输入数'),
         ('timeout', 300, 1, 86400, '单窗 fp 超时秒数；超时整批不提交'),
     ]:
@@ -130,6 +135,7 @@ def windows(z, H, ref, tmp, tag):
             result.append(worker.Window(dict(job, wins=[w]), idx, ih, target, cp))
     if not result:
         raise ValueError('范围内无可用窗口；检查起点、过渡段或 --at（至少需约 8 个计时帧）')
+    continuation.link(result)
     return result
 
 
@@ -167,7 +173,8 @@ def restore(db, key, windows):
             raise ValueError('原稿、地图、起点、模拟器、程序或搜索配置已变，请使用新输出目录')
         return state
     state = dict(key=key, layout=layout, rounds=0, stats=[{} for w in windows],
-                 parents=[[] for w in windows], waiting=[[] for w in windows], counts={}, best=None)
+                 parents=[[] for w in windows], waiting=[[] for w in windows],
+                 crossings={}, recent_repairs={}, counts={}, best=None)
     db.execute('INSERT INTO progress VALUES(1,?)', (json.dumps(state),))
     db.commit()
     return state
@@ -176,9 +183,14 @@ def restore(db, key, windows):
 def publish(ctx, state):
     best = state['best']
     ks = Move.load(best['move']).apply(ctx.H) if best else ctx.H
-    summary = {k:v for k,v in state.items() if k not in ('parents', 'waiting')}
+    private = ('parents', 'waiting', 'recent_repairs', 'crossings')
+    summary = {k:v for k,v in state.items() if k not in private}
     summary['waiting_sizes'] = list(map(len, state['waiting']))
-    summary.update(gain=best['gain'] if best else 0, old_clock=ctx.ref['time']/T,
+    names = ('seed','batch','steps','max_steps','short','timing','anchors','repair','full',
+             'repair_stages','cross_rooms','explore_pct','no_resync')
+    summary['settings'] = {k:vars(ctx.args)[k] for k in names if k in vars(ctx.args)}
+    summary.update(algorithm='ab', gain=best['gain'] if best else 0,
+                   old_clock=ctx.ref['time']/T,
                    file_gain=best['file_gain'] if best else 0, inputs_sha256=identity(ks),
                    bounds=[ctx.args.lo, ctx.args.hi], elite_sizes=list(map(len,state['parents'])))
     atomic(ctx.args.out/'改稿.json', dict(input_format='celeste_ai', inputs=pack(ks)))
@@ -198,6 +210,22 @@ def verify_saved(ctx, state):
         raise RuntimeError('续跑最佳稿复验失败')
 
 
+def proposals(moves, quota, percent, accept):
+    """Always prefer strict joins. Either group can use unfilled slots."""
+    strict = (m for m in moves if not m.kind.endswith('probe'))
+    probes = (m for m in moves if m.kind.endswith('probe')) if percent else ()
+    selected = []
+    for candidates, limit in ((strict,quota-quota*percent//100), (probes,quota), (strict,quota)):
+        if len(selected) >= limit:
+            continue
+        for m in candidates:
+            if accept(m):
+                selected.append(m)
+                if len(selected) >= limit:
+                    break
+    return selected
+
+
 def batch(ctx, db, pool, state):
     z = ctx.args
     active = [i for i, stat in enumerate(state['stats']) if not stat.get('mismatch')]
@@ -206,30 +234,30 @@ def batch(ctx, db, pool, state):
     trials = portfolio.choose([state['stats'][i] for i in active], z.batch, z.seed, z.steps, z.max_steps)
     for t in trials:
         t['index'] = active[t['index']]
+        if z.cross_rooms:
+            roots = state['crossings'].get(str(t['index']), [])
+            continuation.schedule(t, roots, state['stats'])
     generated = list(pool.map(worker.generate, trials))
     tasks = []
     # Single writer, exact input dedup, deterministic ownership even with races.
     # Commit dedup, elite archive, scores and all logs in the SAME transaction.
     original = identity(ctx.H)
+    def accept(m):
+        key = identity(m.apply(ctx.H))
+        return key != original and db.execute('INSERT OR IGNORE INTO seen VALUES(?)', (key,)).rowcount
+
     with db:
         for t, (moves, _) in zip(trials, generated, strict=True):
-            selected = []
-            for candidates, quota in [(moves, z.short), (worker.timing_moves(ctx, t), z.timing)]:
-                if not quota:
-                    continue
-                for m in candidates:
-                    key = identity(m.apply(ctx.H))
-                    if key != original and db.execute('INSERT OR IGNORE INTO seen VALUES(?)', (key,)).rowcount:
-                        selected.append(m)
-                        quota -= 1
-                        if not quota:
-                            break
+            selected = proposals(moves, z.short, z.explore_pct, accept)
+            if z.timing:
+                selected.extend(proposals(worker.timing_moves(ctx, t), z.timing, 0, accept))
             i = t['index']
             waiting = state['waiting'][i]
             # For a single full slot, alternate fresh work with deferred work.
             drain = z.full > 1 or t['visit'] % 2 == 1 or not selected
             deferred = waiting.pop(0) if waiting and drain else None
-            tasks.append((t, selected, state['parents'][i], deferred))
+            recent = state['recent_repairs'].get(str(i), [])
+            tasks.append((t, selected, state['parents'][i], deferred, recent))
         results = list(pool.map(worker.evaluate, tasks))
         totals = Counter(state['counts'])
         for slot, (t, (_, metrics), result) in enumerate(zip(trials, generated, results, strict=True)):
@@ -243,10 +271,20 @@ def batch(ctx, db, pool, state):
                 state['best'] = hit
             entry = max((r['entry'] or 0 for r in result['rows'] if r['stage'] == 'short'), default=0)
             portfolio.observe(state['stats'][i], t, gain=hit['gain'] if hit else 0, early=c['early'],
-                              alive=c['alive'], novelty=c['short'], steps=c['steps'], entry=entry)
+                              alive=c['alive'], novelty=c['short'], steps=c['steps'], entry=entry,
+                              rows=result['rows'], hi=z.hi)
             if c['model_mismatch']:
                 state['stats'][i]['mismatch'] = True
+            roots = result.pop('crossings', [])
+            if roots:
+                entries = state['crossings']
+                entries[str(i)] = continuation.retain(entries.get(str(i), []) + roots)
             state['parents'][i] = worker.archive(state['parents'][i] + result.pop('parents'))
+            keys = result.pop('repair_keys', [])
+            if keys:
+                recent = state['recent_repairs'].setdefault(str(i), [])
+                recent.extend(keys)
+                del recent[:-256]
             queue = state['waiting'][i]
             queue.extend(result.pop('waiting'))
             # Protect one FIFO slot and resample the rest by evidence, not age.

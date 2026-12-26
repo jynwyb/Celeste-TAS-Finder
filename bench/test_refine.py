@@ -10,8 +10,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'finder'))
 import refine
+import continuation
+import portfolio
 import refine_worker as worker
-from rejoin import Move, T, anchor_batch, matched_events, phase, scoped, verdict
+from rejoin import Move, T, align_wait, anchor_batch, matched_events, phase, scoped, verdict
 
 
 def anchors(H, ref, x, e, m, hi, radius):
@@ -72,6 +74,20 @@ class RejoinTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.m.apply(self.H, 3)
 
+    def test_align_before_boundary_only_for_identical_suffix(self):
+        H = ['1,R']*10 + ['1']*40 + ['1,U']
+        m = Move(3,7,['1,J']*3,'length')
+        # Reference entry 45. Actual entry 42, two rows early after accounting for shift.
+        p = dict(drift=-2, age=4, entry=2, ld=0)
+        fixed = align_wait(H,m,p,46,30,6)
+        self.assertEqual(fixed.apply(H), m.apply(H)[:42] + H[45:])
+        self.assertTrue(scoped(H, fixed.apply(H), 3, 30))
+        self.assertEqual((fixed.shift,fixed.b), (-3,30))
+        self.assertIsNone(align_wait(H,m,p,46,30,1))
+        self.assertIsNone(align_wait(H,m,dict(p,ld=2),46,30,6))
+        for changed in [H[:33]+['1,J']+H[34:], ['1,P,N,T']*51, ['1,A:0:1']*51]:
+            self.assertIsNone(align_wait(changed,m,p,46,30,6))
+
     def test_terminal_verdict_is_not_input_length(self):
         keys = self.H[:4]+['1']+self.H[4:]
         good = trace(14, self.ref['events'])
@@ -98,9 +114,10 @@ class ResumeTest(unittest.TestCase):
                     return [([Move(1,3,['1,J'],'merge')], dict(steps=5)) for _ in jobs]
                 if self.fail:
                     raise RuntimeError('native interruption')
-                return [dict(hits=[], rows=[], parents=[], waiting=[], counts={'short':len(m)}) for _,m,_,_ in jobs]
+                return [dict(hits=[], rows=[], parents=[], waiting=[], counts={'short':len(m)}) for _,m,_,_,_ in jobs]
         with TemporaryDirectory() as tmp, sqlite3.connect(':memory:') as db:
-            z = SimpleNamespace(out=Path(tmp), batch=2, seed=0, steps=5, max_steps=100, short=3, timing=0, full=2, lo=1, hi=3)
+            z = SimpleNamespace(out=Path(tmp), batch=2, seed=0, steps=5, max_steps=100, short=3, timing=0, full=2, lo=1, hi=3,
+                                cross_rooms=0, explore_pct=0)
             w = worker.Window(dict(room='A', wins=[{'a':1}]), [1,2], 9, None, '')
             ctx = worker.Context(['1']*10, trace(10, []), [w], z, None)
             state = refine.restore(db,'abc',[w])
@@ -126,12 +143,12 @@ class ResumeTest(unittest.TestCase):
         candidates = []
         for j in range(6):
             p = dict(entry=10-j*3, distance=0, drift=0, ld=0, pivot=12+5*j)
-            parent = worker.parent_record(dict(move=m,phase=p,count=50+j,live=True), 1, 50)
+            parent = worker.rolling_parent(dict(move=m,phase=p,count=50+j,live=True), 1, 50, 5)
             self.assertEqual(parent['survived'], 53+j)
             candidates.append(parent)
         chosen = worker.archive(candidates)
         self.assertEqual(len(chosen), 4)
-        self.assertEqual(chosen[-1]['phase']['entry'], -5)
+        self.assertEqual([r['phase']['entry'] for r in chosen],[10,7,4,1])
         self.assertFalse(worker.archive([dict(parent, phase=dict(p,pivot=48))]))
         H = ['1,R']*51
         H[17] = '1,F,23'
@@ -158,3 +175,199 @@ class ResumeTest(unittest.TestCase):
         with patch.object(worker, 'ctx', SimpleNamespace(args=SimpleNamespace(ch='8B')), create=True):
             with self.assertRaises(RuntimeError):
                 list(worker.replay(sim, [['1']], {}, 'short'))
+
+
+class FeedbackTest(unittest.TestCase):
+    def test_siblings_charge_once_and_progress_resets(self):
+        state = {}
+        for visit in range(8):
+            shift = -visit
+            row = dict(entry=1, death_at=210+shift, shift=shift, hazard='A')
+            portfolio.observe(state, dict(visit=visit, profile='ab'), gain=0, early=20, alive=20,
+                              novelty=20, steps=100, entry=1, rows=[row]*20, hi=300)
+            if visit == 0:
+                self.assertEqual(state['penalty'], 0)
+            self.assertLessEqual(state.get('repeats', 0), visit)
+        self.assertLessEqual(len(state['hazards']), 6)
+        self.assertGreater(state['penalty'], state['reward'])
+        clean = dict(visits=8, reward=2)
+        # Still explored even at maximum penalty.
+        choices = portfolio.choose([state, clean], 8, 0, 100, 100)
+        self.assertEqual(choices[0]['index'], 1)
+        self.assertIn(0, [t['index'] for t in choices])
+        self.assertTrue(portfolio.feedback(state, [dict(row, death_at=250+shift)], 300, False))
+        self.assertEqual((state['penalty'], state['frontier']), (0, 250))
+
+    def test_different_hazard_and_recovery(self):
+        s = {}
+        row = dict(entry=3, death_at=100, shift=0, hazard='spike')
+        for hazard in ('spike', 'spinner', 'fire'):
+            portfolio.feedback(s, [dict(row, hazard=hazard)], 125, False)
+        self.assertEqual(s['penalty'], 0)
+        portfolio.feedback(s, [row], 125, False)
+        self.assertGreater(s['penalty'], 0)
+        self.assertTrue(portfolio.feedback(s, [dict(entry=2, checkpoint_gain=0)], 125, False))
+        self.assertEqual(s['penalty'], 0)
+        self.assertFalse(portfolio.feedback(s, [dict(entry=2, checkpoint_gain=0)], 125, False))
+
+    def test_short_deaths_do_not_outvote_successful_long_tests(self):
+        s = {}
+        death = dict(entry=None, death_at=10, shift=0, hazard='A')
+        rows = [death]*10 + [dict(entry=0,full_stop='cutscene',checkpoint_gain=0)]*3
+        for _ in range(4):
+            portfolio.feedback(s,rows+[dict(death,full_stop='death')],100,False)
+        self.assertEqual(s['penalty'],0)
+        for _ in range(4):
+            portfolio.feedback(s,rows+[dict(death,entry=1,full_stop='death')],100,False)
+        self.assertGreater(s['penalty'],0)
+
+
+class RollingTest(unittest.TestCase):
+    def test_new_obstacle_or_stay_pinned(self):
+        H = ['1,R']*120
+        def candidate(m, count, live=False):
+            return dict(move=m, phase=dict(entry=1, drift=0, ld=1, distance=2, pivot=None),
+                        live=live, count=count, log={'stop':'done' if live else 'death'})
+        m = Move(10, 16, ['1,J']*4, 'merge')
+        first = worker.rolling_parent(candidate(m, 35), 5, 98, 2)
+        root = worker.archive([first])[0]
+        child = next(worker.repairs(H, [root], 6, 11))[0]
+        for count, live, limit in [(39,False,2), (70,True,2), (70,False,1)]:
+            p = worker.rolling_parent(candidate(child,count,live), 5, 98, limit, root)
+            self.assertEqual((p['pivot'],p['chain']), (root['pivot'],[]))
+        p = worker.rolling_parent(candidate(child,70), 5, 98, 2, root)
+        second = worker.archive([json.loads(json.dumps(p))])[0]
+        self.assertGreaterEqual(second['left'], root['right'])
+        self.assertEqual(len(second['chain']), 1)
+        for edit, _, _ in worker.repairs(H, [second], 6, 42):
+            self.assertEqual(edit.shift, -2)
+            self.assertTrue(scoped(child.apply(H), edit.apply(H), second['left'], second['right']))
+            self.assertTrue(scoped(H, edit.apply(H), 10, 98))
+        bad = dict(second, chain=[[8, 9, second['left']+1]])
+        with self.assertRaises(ValueError):
+            list(worker.repairs(H, [bad], 6, 42))
+
+    def test_two_waves_share_quota_and_verify_from_start(self):
+        H = ['1,R']*100
+        args = SimpleNamespace(ch='8B', lo=5, hi=95, repair_stages=3, repair=8,
+                               full=2, lookahead=120, anchors=0, radius=6, no_resync=False, start='origin')
+        win = worker.Window(dict(e=0), [], 99, None, 'checkpoint')
+        ctx = worker.Context(H, trace(100, []), [win], args, None)
+        trial = dict(index=0, visit=0, options={'seed':15})
+        waves = []
+        def play(sim, sequences, counts, stage, **kw):
+            if not sequences:
+                return
+            waves.append(stage)
+            for seq in sequences:
+                counts[stage] += 1
+                self.assertTrue(scoped(H, seq, 5, 95))
+                if stage=='short' or (stage=='repair' and waves.count('repair')==1):
+                    n = 30 if stage=='short' else 70
+                    yield dict(trace(n, [[n,'death','A']]), terminal=False,stop='death')
+                else:
+                    yield trace(len(seq), [])
+        with patch.object(worker, 'ctx', ctx, create=True), patch.object(worker, 'replay', play), \
+                patch.object(worker, 'Sim') as sim:
+            result = worker.evaluate((trial, [Move(8,10,['1,J'],'merge')], [], None, []))
+        counts = result['counts']
+        self.assertEqual(counts['repair'], 8)
+        self.assertEqual(counts['repair_stage_1'] + counts['repair_stage_2'], 8)
+        self.assertGreater(counts['repair_stage_2'], 0)
+        self.assertEqual(counts['full'], 2)
+        self.assertEqual(counts['verify'], counts['wins'])
+        self.assertGreater(counts['wins'], 0)
+        self.assertEqual(sim.call_args.args[0], 'origin')
+        self.assertTrue(result['waiting'])
+        for r in result['waiting']:
+            self.assertEqual(1+len(r['root']['chain']), r['log']['repair_stage'])
+        # A deferred long replay must retain the original pinned interval.
+        deferred = json.loads(json.dumps(result['waiting'][0]))
+        def late_failure(sim, sequences, counts, stage, **kw):
+            for seq in sequences:
+                self.assertEqual(stage, 'full')
+                yield dict(trace(90, [[90,'death','A']]), terminal=False,stop='death')
+        with patch.object(worker, 'ctx', ctx, create=True), patch.object(worker, 'replay', late_failure), \
+                patch.object(worker, 'Sim'):
+            resumed = worker.evaluate((trial, [], [], deferred, []))
+        self.assertTrue(resumed['parents'])
+        self.assertTrue(all(p['left'] >= deferred['root']['right'] for p in resumed['parents']))
+
+
+class ContinuationTest(unittest.TestCase):
+    def setUp(self):
+        self.w = worker.Window(dict(e=0,wins=[dict(a=5)]), [], 19, 25, 'original')
+        self.dest = worker.Window(dict(e=25,room='B',wins=[dict(a=25)]), list(range(24,70)), 70, 75, 'B')
+        self.ctx = worker.Context(['1,L']*90, trace(90, [[20,'room','B'],[25,'entered','B']]),
+                                  [self.w,self.dest], SimpleNamespace(hi=72), None)
+        continuation.link(self.ctx.windows)
+        self.move = Move(5, 12, ['1,J']*4, 'merge')
+        self.replay = dict(trace(26, [[17,'room','B'],[22,'entered','B']]), room='B',
+                           player={'StateMachine.State':0, 'Speed':[1,0], 'Position':[26,1], 'Dashes':1},
+                           stop='done', terminal=False)
+
+    def test_cross_room_uses_replayed_prefix_and_leaves_one_frame(self):
+        branch = continuation.capture(self.ctx, self.w, self.move, self.replay, 0, 0)
+        self.assertEqual((branch['bank'],branch['offset'],branch['dest']), (3,4,1))
+        trial = dict(options=dict(steps=100,seed=7),visit=2)
+        continuation.schedule(trial,[branch],[{},{}])
+        self.assertEqual(trial['options']['lead'], -2)
+        self.assertEqual(trial['options']['steps'],100)
+        job = dict(e=25,wins=[dict(a=25,taus=list(range(6,46)))])
+        prefix = continuation.start(job,branch)
+        self.assertEqual(prefix.keys, self.move.apply(self.ctx.H)[5:26])
+        self.assertEqual((prefix.a,prefix.b,prefix.seam), (5,29,26))
+        self.assertEqual(job['wins'][0]['continuation']['previous'], 'L')
+        self.assertGreaterEqual(min(job['wins'][0]['taus']),12)
+        self.assertEqual(continuation.retain([branch]*10),[branch])
+
+    def test_no_handoff_with_wrong_room_unknown_clock_or_outside(self):
+        for bad in (dict(room='A'), dict(transitioning=True), dict(player=None),
+                    dict(events=[[17,'room','C'],[22,'entered','B']]),
+                    dict(stop='death'),dict(time=self.replay['time']+1)):
+            self.assertIsNone(continuation.capture(self.ctx,self.w,self.move,
+                                                  dict(self.replay,**bad),0,0))
+        self.ctx.args.hi=28
+        self.assertIsNone(continuation.capture(self.ctx,self.w,self.move,self.replay,0,0))
+        continuation.link([self.w])
+        self.assertIsNone(self.w.successor)
+
+    def test_only_a_new_transition_counts_as_another_lead(self):
+        p = phase(self.ctx.ref, self.replay, 0, self.move, continued_from=25)
+        self.assertEqual(p['carry'], 3)
+        self.assertIsNone(p['entry'])
+        ref = trace(90, self.ctx.ref['events'] + [[35,'room','C'], [40,'entered','C']])
+        replay = trace(44, self.replay['events'] + [[34,'room','C'], [39,'entered','C']])
+        p = phase(ref, replay, 0, self.move, continued_from=25)
+        self.assertEqual((p['carry'],p['entry']), (3,1))
+
+    def test_intermediate_prefix_requires_observed_live_progress(self):
+        self.ctx.args.repair_stages=3
+        branch = continuation.capture(self.ctx,self.w,self.move,self.replay,0,0)
+        later = worker.Window(dict(e=25,room='B',wins=[dict(a=55)]),list(range(54,71)),70,75,'B')
+        self.ctx.windows.append(later)
+        move = Move(5,44,['1,J']*36,'cross')
+        point = continuation.milestone(self.ctx,branch,move,70)
+        self.assertEqual(point,(2,6,61))
+        replay = dict(self.replay | trace(58,self.replay['events']), stop='done',terminal=False)
+        p = phase(self.ctx.ref, replay, 0, move, continued_from=25)
+        advanced = continuation.advance(self.ctx,branch,point,move,replay,p,0)
+        self.assertEqual((advanced['hops'],advanced['stage'],advanced['bank']), (1,1,3))
+        prefix = Move.load(advanced['prefix'])
+        self.assertEqual(prefix.apply(self.ctx.H),move.apply(self.ctx.H))
+        self.assertIsNone(continuation.advance(self.ctx,branch,point,move,dict(replay,stop='death'),p,0))
+        self.assertIsNone(continuation.advance(self.ctx,branch,point,move,replay,dict(p,ld=0),0))
+        self.assertIsNone(continuation.milestone(self.ctx,branch,move,60))
+        self.assertIsNone(continuation.milestone(self.ctx,dict(branch,stage=2),move,70))
+
+    def test_probe_quota_and_refill(self):
+        strict = [Move(1,i+2,['1,L'],'merge') for i in range(12)]
+        probes = [Move(2,i+3,['1,R'],'cross_probe') for i in range(12)]
+        accept = lambda m: m.b != 4
+        chosen = refine.proposals(probes+strict,10,20,accept)
+        self.assertEqual(sum(m.kind=='merge' for m in chosen), 8)
+        self.assertEqual(len(chosen), 10)
+        self.assertTrue(all(accept(m) for m in chosen))
+        self.assertEqual(refine.proposals(strict,10,20,accept), [m for m in strict if accept(m)][:10])
+        self.assertEqual(len(refine.proposals(strict[:2]+probes,10,20,accept)),10)
+        self.assertEqual(refine.proposals(strict+probes,10,0,accept), [m for m in strict if accept(m)][:10])
