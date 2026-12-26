@@ -37,7 +37,7 @@ struct Hum {
     bool ok = false;
     int bad = -1;
     Node raw;
-    int fz = 0;
+    int fz = 0, exitEnd = -1;
 };  // raw：起点原样；fz：起点还剩几帧冻结（n[0] 是冻结走完以后）
 // 圆刺的真时刻表：把 ext.py 挑出来的几颗、镜头和触发器读进 W.spx，每颗每帧轮不轮到查按 Scene.OnInterval 先算好
 static void spLoad(
@@ -154,8 +154,18 @@ static void spLoad(
             X.kb.push_back({f(z.a[0]), f(z.a[1]), f(z.a[2]), 32});
         }
 }
+// Keep calibrated worlds at stable addresses while assembling a single tree.
+struct TreeJob {
+    struct Prepared {
+        World world;
+        std::vector<Node> track;
+    };
+    std::deque<Prepared> prefix;
+    route::Course course;
+    int nextInput = -1;
+};
 // 一个窗口。Jw：窗口自己的字段；没有的去公共字段里找
-static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, int wi) {
+static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, int wi, TreeJob &tree, bool prepare = false) {
     auto get = [&](const char *q) -> const JV * {
         auto p = Jw.get(q);
         return p ? p : J.get(q);
@@ -178,8 +188,11 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         return 3;
     }
     if (auto dest = get("nextRoom")) {
-        auto it = std::find(W.destinations.begin(), W.destinations.end(), dest->s);
-        if (it != W.destinations.end()) W.expectedRoom = int(it - W.destinations.begin());
+        for (size_t i = 0; i < W.triggers.size(); ++i)
+            if (W.triggers[i].destination == dest->s) {
+                W.expectedRoom = int(i);
+                break;
+            }
     }
     DT = 0.0166667f;
     bool core = W.core;
@@ -679,8 +692,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 h.bad = t;
                 return h;
             }
-            if (q.s.exit)
+            if (q.s.exit) {
+                h.exitEnd = i + 1;
                 break;
+            }
         }
         h.ok = h.n.back().s.igt == N && (exitwin ? h.n.back().s.exit != 0 : !h.n.back().s.exit);
         if (!h.ok)
@@ -1188,6 +1203,38 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         vert = q9 >= 3;
         sg = q9 == 1 || q9 == 4 ? 1.f : -1.f;
     }  // 往哪边出房以底稿在模型里真正出去的方向为准：ax、sg 是按换房前后坐标差猜的，飞快冲出去的房间会猜反，早出房的就一条都收不到
+    auto &course = tree.course;
+    if (!course.rooms.empty()) {
+        const auto &from = course.rooms.back().world;
+        if (tree.nextInput != a || a != int(J["e"].n) || H.fz || get("continuation") ||
+            from.triggers[from.expectedRoom].destination != W.room || H.n.front().s.hold || H.n.front().s.freeze)
+            return 4;
+    }
+    if (prepare) {
+        const int end = int(F("exitEnd", -1)), next = int(F("entryEnd", -1));
+        const int ticks = int(F("transitionIGT", -1));
+        const auto &exit = H.n.back().s;
+        if (!H.ok || !exitwin || !exit.exit || W.expectedRoom < 0 || exit.exitRoom != W.expectedRoom ||
+            a < 0 || a + H.fz >= end || end != H.exitEnd || next < end || next > int(k.size()) || ticks < 0 ||
+            ticks > next - end || get("continuation"))
+            return 4;
+        if (course.rooms.empty()) {
+            course.begin = a;
+            course.cut = a + H.fz;
+        }
+        tree.nextInput = next;
+        const int neighbour = W.expectedRoom, side = exit.exit;
+        tree.prefix.push_back({std::move(W), std::move(H.n)});
+        auto &p = tree.prefix.back();
+        course.add(p.world, p.track);
+        course.links.push_back({side, neighbour, ticks, Keys(k.begin() + end, k.begin() + next)});
+        return 0;
+    }
+    course.add(W, H.n);
+    if (course.last() && !course.calibrated()) {
+        fprintf(stderr, "unsupported transition into %s\n", W.room.c_str());
+        return 4;
+    }
     if (auto q = get("kill")) {
         int k9 = 0;
         if (W.spx.n)
@@ -1786,9 +1833,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                     : want == 3 ? -12
                                 : 0);
         lite::R nr{W.bl - 1e5f, W.bt - 1e5f, 2e5f, 2e5f};
-        for (auto &r : W.rms)
-            if (ox >= r.x && ox < r.x + r.w && oy >= r.y && oy < r.y + r.h)
-                nr = r;
+        if (int i = W.trigger(ox, oy); i >= 0) nr = W.triggers[i].region;
         typedef std::pair<float, int> PI;
         std::vector<PI> hq;
         auto cmp = [](const PI &a, const PI &b) {
@@ -1912,10 +1957,11 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         if (!s.exit)
             return 0;
         if (W.expectedRoom >= 0 && s.exitRoom >= 0 && s.exitRoom != W.expectedRoom) return -1;
-        if (s.exit != want || !exitwin || good || s.igt > tgt)
+        if (s.exit != want || !exitwin || good || course.relative(n) > tgt)
             return -1;
         uint64_t h = 3;
-        h = mix(h, (uint64_t)s.igt << 40 | (uint64_t)(uint16_t)(int)std::nearbyint(Lt(s)) << 20 |
+        if (course.last()) h = mix(h, n.entered);
+        h = mix(h, (uint64_t)n.elapsed() << 40 | (uint64_t)(uint16_t)(int)std::nearbyint(Lt(s)) << 20 |
                        (uint64_t)s.duck << 2 | (uint64_t)s.dashes);
         h = mix(h, (uint64_t)(int64_t)std::nearbyint(s.vx) << 20 ^ (uint64_t)(int64_t)std::nearbyint(s.vy));
         h = mix(h, (uint64_t)s.st | (uint64_t)fr(s.dcd) << 8 | (uint64_t)fr(s.varT) << 16 | (uint64_t)fr(s.datk) << 24 |
@@ -2088,7 +2134,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     if (MM > 0)
         c.see = [&](uint32_t i, const Node &n) {
             for (int L = lead; L < lead + gains; L++) {
-                int tau = n.s.igt + L;
+                int tau = course.relative(n) + L;
                 if (tau < 1 || tau >= (int)hp.size() || !isT[tau])
                     continue;
                 float o = off2(n.s, H.n[tau].s);
@@ -2130,7 +2176,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                     // Keep this view only until the next candidate lookup.
                     const Node &candidate = f[z.second];
                     const S &s9 = candidate.s;
-                    const int tau = s9.igt + L;
+                    const int tau = course.relative(candidate) + L;
                     const S &hh = H.n[std::min<size_t>(tau, H.n.size() - 1)].s;
                     if (got >= (hh.st == DASH && hh.coph >= 1 && hh.coph <= 2 ? 3 * MM : MM))
                         break;
@@ -2142,7 +2188,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                         bound=distance*.95f;
                     }
                     uint64_t key=mix(exact(candidate, true), L);
-                    if (continuation || approximate) key=mix(key,tau);
+                    if (continuation || approximate || course.last()) key=mix(key,tau);
+                    if (course.last()) key = mix(key, candidate.entered);
                     if (!mseen.insert(key).second)
                         continue;
                     bool ok9 = tailOK(candidate, tau);
@@ -2151,7 +2198,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                             break;
                         continue;
                     }
-                    mg.push_back({f.bk.pin(f.rc[z.second]), tau, s9.igt, z.first + (ok9 ? 0.f : 50.f),
+                    mg.push_back({f.bk.pin(f.rc[z.second]), tau, course.relative(candidate), z.first + (ok9 ? 0.f : 50.f),
                                   s9.x + s9.rx, s9.y + s9.ry, s9.vx, s9.vy, approximate});
                     got += ok9;
                 }
@@ -2185,21 +2232,31 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         previous = kmask((*continuation)["previous"].s);
         n0.pj = (previous & (3 << 4)) != 0;
     }
-    std::vector<Node> roots{n0};
-    c.T = tgt;
+    course.select(0);
+    std::vector<Node> roots{course.last() ? course.rooms.front().track.front() : n0};
+    const int total = course.rooms.back().start + tgt;
+    c.T = total;
+    for (const auto &link : course.links) c.T -= link.ticks;
     Result R;
     if (H.n.empty()) {
         fprintf(stderr, "missing reference or search roots for window %d\n", wi);
         return 3;
     }
     route::Lineage lineage;
-    route::run_acebeam(R, W, roots, c, H.n, lead, tgt, F, wi, continuationSteps, lineage);
+    route::run_acebeam(R, course, roots, c, lead, total, F, wi, continuationSteps, lineage);
     std::vector<std::pair<double, size_t>> o;
     for (size_t i = 0; i < R.goals.size(); i++)
         o.push_back({gap(R.s(R.goals[i])) + .25 * oth(R.s(R.goals[i])), i});
     std::sort(o.begin(), o.end());
     const int a9 = a + (continuation ? 0 : H.fz);
-    auto outK = [&](int root, const std::vector<Act> &p) {
+    auto outK = [&](int root, const std::vector<Act> &p, int expected) {
+        if (course.last()) {
+            Keys q;
+            Node end;
+            if (!course.replay(roots[root], p, k, q, end) || course.relative(end) != expected)
+                throw std::runtime_error("cross-room path could not be replayed");
+            return q;
+        }
         Keys q = toKeys(W, roots[root], p, previous);
         q.insert(q.begin(), k.begin() + a, k.begin() + a9);
         return q;
@@ -2207,21 +2264,22 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     int M = std::min<int>(F("n_out", 1500), o.size());
     std::map<int, int> cnt;
     for (auto &g : R.goals)
-        cnt[N - R.s(g).igt]++;
+        cnt[N - course.relative(R.node(g))]++;
     for (int i = 0; i < M; i++) {
         auto &g = R.goals[o[i].second];
         int root = 0;
         auto p = path(R, g.rec, &root);
         p.push_back(g.a);
-        Keys q = outK(root, p);
+        Keys q = outK(root, p, course.relative(R.node(g)));
         for (auto &z : q)
             z = anaStr(z);
-        auto &s = R.s(g);
+        const auto &goal = R.node(g);
+        const auto &s = goal.s;
         fprintf(
             f,
             "{\"w\":%d,\"root\":%d,\"gap\":%.5f,\"oth\":%.3f,\"lead\":%d,\"exit\":[%.6f,%.6f,%.6f,%.6f],\"st\":%d,"
             "\"d\":%d,\"duck\":%d,\"dcd\":%d,\"varT\":%d,\"wrT\":%d,\"wr\":%.2f,\"dd\":[%.3f,%.3f],\"inputs\":%s}\n",
-            wi, root, gap(s), oth(s), N - s.igt, s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.dashes, s.duck, fr(s.dcd),
+            wi, root, gap(s), oth(s), N - course.relative(goal), s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.dashes, s.duck, fr(s.dcd),
             fr(s.varT), fr(s.wrT), s.wr, s.ddx, s.ddy, inputs_json(compressK(q)).c_str());
     }
     std::sort(mg.begin(), mg.end(), [](const MG &a, const MG &b) {
@@ -2241,7 +2299,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         auto &z = mg[i];
         int root = 0;
         auto p = path(R, z.rec, &root);
-        Keys q = outK(root, p);
+        Keys q = outK(root, p, z.igt);
         for (auto &z9 : q)
             z9 = anaStr(z9);
         fprintf(
@@ -2273,13 +2331,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
 }
 #include "ab_policy.hpp"
 
-int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--policy")) return ab_policy::run();
-    if (argc != 3) {
-        fprintf(stderr, "usage: fp job.json output.jsonl\n");
-        return 2;
-    }
-    JV J = jparse(read_file(argv[1]));
+static World loadWorld(const JV &J) {
     auto F = [&](const char *k, double d) {
         auto p = J.get(k);
         return p ? (p->t == JV::BOOL ? (double)p->b : p->n) : d;
@@ -2315,6 +2367,33 @@ int main(int argc, char **argv) {
     W.load(J["map"].s, J["room"].s);
     W.core = W.core || core;
     lite::setCP(W);
+    return W;
+}
+
+static int run(const JV &job, const JV &win, const World &W, const Keys &k, FILE *f, int wi) {
+    TreeJob tree;
+    if (auto prefix = job.get("prefix")) {
+        if (prefix->a.empty() || prefix->a.size() > 8) return 4;
+        for (const auto &p : prefix->a) {
+            if (!p.get("wins") || p["wins"].a.size() != 1 || p["plan"].s != job["plan"].s ||
+                p["map"].s != job["map"].s || p["state"].s != job["state"].s)
+                return 4;
+            int rc = window(p, p["wins"].a.front(), loadWorld(p), k, f, wi, tree, true);
+            if (rc) return rc;
+        }
+        lite::setCP(W);
+    }
+    return window(job, win, W, k, f, wi, tree);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--policy")) return ab_policy::run();
+    if (argc != 3) {
+        fprintf(stderr, "usage: fp job.json output.jsonl\n");
+        return 2;
+    }
+    JV J = jparse(read_file(argv[1]));
+    World W = loadWorld(J);
     Keys k = planKeys(J["plan"].s);
     FILE *f = fopen(argv[2], "w");
     if (!f) {
@@ -2324,13 +2403,13 @@ int main(int argc, char **argv) {
     int rc = 0;
     if (auto ws = J.get("wins")) {
         for (size_t i = 0; i < ws->a.size(); i++) {
-            int r = window(J, ws->a[i], W, k, f, (int)i);
+            int r = run(J, ws->a[i], W, k, f, (int)i);
             if (r)
                 printf("{\"w\":%d,\"err\":%d}\n", (int)i, r);
             fflush(stdout);
         }
     } else
-        rc = window(J, JV(), W, k, f, 0);
+        rc = run(J, JV(), W, k, f, 0);
     fclose(f);
     return rc;
 }

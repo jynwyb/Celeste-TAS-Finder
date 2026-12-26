@@ -6,7 +6,7 @@ from core import DATA, Sim, T, pack, rooms
 AX = ('x', 'y', 'vx', 'vy')
 
 
-def build(z, H, rh, j, left, right, forced, plan, dest, tag):
+def build(z, H, rh, j, left, right, forced, plan, dest, tag, through=False):
     ch, st = z.ch, z.start
     dest.mkdir()
     with Sim(st) as S0:
@@ -90,7 +90,8 @@ def build(z, H, rh, j, left, right, forced, plan, dest, tag):
             N = Nx if ex else min(hz, Nx - 1)
             idx = []
             q = max(0, a - 1)
-            if N < 8:
+            # Even the final playable frame can be the first edge of a multi-room path.
+            if N < (1 if through and ex else 8):
                 continue
             for t in range(N + 1):
                 while q + 1 <= ih and Tm[q + 1] <= b0 + t * T + 5:

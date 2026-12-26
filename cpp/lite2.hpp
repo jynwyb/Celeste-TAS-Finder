@@ -652,9 +652,8 @@ struct World {
             exitD = !(flag->t == JV::BOOL ? flag->b : flag->n != 0);
         for (auto &r : d["rooms"].a)
             if (&r != me) {
-                destinations.push_back(r["name"].s);
-                rms.push_back({(float)num(r, "x", 0), (float)num(r, "y", 0), (float)num(r, "width", 0),
-                               (float)num(r, "height", 0)});
+                triggers.push_back({{(float)num(r, "x", 0), (float)num(r, "y", 0), (float)num(r, "width", 0),
+                                     (float)num(r, "height", 0)}, r["name"].s});
             }
         if (auto wp = M.get("windPattern")) {
             std::string z = wp->s;
@@ -1067,17 +1066,22 @@ struct World {
                 spOff[i] = 1 << 29;
             }
     }
-    std::vector<R> rms;
+    struct RoomTrigger {
+        R region;
+        std::string destination;
+        bool contains(float x, float y) const {
+            return x >= region.x && y >= region.y && x < region.x + region.w && y < region.y + region.h;
+        }
+    };
+    std::vector<RoomTrigger> triggers;
     float playBottom() const { return bb - bt == 184 ? bb - 4 : bb; }
-    std::vector<std::string> destinations;
     int expectedRoom = -1;
     // Geometric trigger at the actual exit probe, not the player's next frame.
     // Prefer the requested neighbour in overlaps; native replay is authoritative.
     int trigger(float x, float y) const {
         int first = -1;
-        for (size_t i = 0; i < rms.size(); ++i) {
-            const auto &r = rms[i];
-            if (x >= r.x && y >= r.y && x < r.x+r.w && y < r.y+r.h) {
+        for (size_t i = 0; i < triggers.size(); ++i) {
+            if (triggers[i].contains(x, y)) {
                 if (expectedRoom < 0 || int(i) == expectedRoom) return int(i);
                 if (first < 0) first = int(i);
             }
@@ -1210,7 +1214,7 @@ struct S {
     float clx = 0, cly = 0, llx = 0, lly = 0, lT = 0, jb = 0, xb = 0, zb = 0;
     int8_t freeze = 0;
     bool dead = 0;
-    int exitRoom = -1; // World::destinations index, only valid on geometric exits
+    int exitRoom = -1; // World::triggers index, only valid on geometric exits
     int8_t exit = 0;  // exit 1R 2L 3U 4D
     // 拿着的东西
     bool hold = 0;

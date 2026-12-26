@@ -1,38 +1,14 @@
 // Self-contained planner checks. No game, map file, TAS or simulator process required.
-#include "route_search.hpp"
+#include "route_fixture.hpp"
 #include <iostream>
 #include <map>
 #include <stdexcept>
-using beam2::Node;
-using lite::World;
-
-static World room(int height = 184) {
-    World w{};
-    w.bl = w.bt = w.gx0 = w.gy0 = 0;
-    w.br = 160;
-    w.bb = height;
-    w.gh = 36;
-    w.gw = 24;
-    w.g.assign(w.gw * w.gh, 0);
-    return w;
-}
-
-static Node spawn(const World &w, int x, int y) {
-    Node n{};
-    initWorld(n.s, w);
-    n.s.x = x;
-    n.s.y = y;
-    n.s.dashes = 1;
-    n.s.face = 1;
-    n.s.vx = 130;
-    return n;
-}
 
 static void exits() {
     for (int height : {180, 184, 192, 240}) {
         auto w = room(height);
-        w.rms.push_back({0, float(height), 160, 184});
-        w.rms.push_back({160, 0, 160, float(height)});
+        w.triggers.push_back({{0, float(height), 160, 184}, "below"});
+        w.triggers.push_back({{160, 0, 160, float(height)}, "right"});
         const int bottom = height == 184 ? 180 : height;
         auto at = [&](int x, int y) {
             auto s = spawn(w, x, y).s;
@@ -48,7 +24,7 @@ static void exits() {
         assert(at(80, bottom + 1).exit == 0);
         assert(at(80, bottom + 16).dead);
         w.exitD = true;
-        w.rms.clear();
+        w.triggers.clear();
         assert(at(80, bottom + 1).exit == 0);
     }
 }
@@ -92,7 +68,7 @@ static void freeze() {
 
 static uint64_t run(uint64_t steps, int id) {
     auto w = room();
-    w.rms.push_back({160, 0, 160, 184});
+    w.triggers.push_back({{160, 0, 160, 184}, "right"});
     lite::setCP(w);
     std::vector<Node> roots{spawn(w, 128, 112), spawn(w, 123, 112)};
     roots[1].s.igt = -2;
@@ -123,7 +99,9 @@ static uint64_t run(uint64_t steps, int id) {
     beam2::Result result;
     route::Lineage lineage;
     uint64_t suffix = 0;
-    route::run_acebeam(result, w, roots, cfg, track, 1, 22, get, id, suffix, lineage);
+    route::Course course;
+    course.add(w, track);
+    route::run_acebeam(result, course, roots, cfg, 1, 22, get, id, suffix, lineage);
     assert(suffix == 0);
     if (steps >= 10000)
         assert(observed && !result.goals.empty());
@@ -145,6 +123,7 @@ static uint64_t run(uint64_t steps, int id) {
     assert(result.B.fre.size() == result.B.nx);
     return hash;
 }
+
 int main() {
     exits();
     scoring();

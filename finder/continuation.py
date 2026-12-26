@@ -1,4 +1,4 @@
-"""Reopen a Lite window inside the next room from a verified native input prefix."""
+"""Link consecutive room windows for AB or the legacy native relay."""
 from core import T
 from rejoin import Move, matched_events, gap
 
@@ -8,6 +8,40 @@ def link(windows):
                 if w.job['wins'][0]['a'] == w.job['e']}
     for w in windows:
         w.successor = by_start.get(w.target)
+
+
+def tree(ctx, index):
+    """Destinations in order. An intermediate window must cover the actual exit."""
+    path = []
+    for _ in range(ctx.args.cross_rooms):
+        w = ctx.windows[index]
+        if w.successor is None or not w.job['wins'][0]['exitwin']:
+            break
+        dest = ctx.windows[w.successor]
+        if not w.exit_idx < w.target < ctx.args.hi or dest.job['e'] != w.target:
+            break
+        goal = dest.job['wins'][0]
+        if not goal['taus'] and not (goal['exitwin'] and dest.exit_idx < ctx.args.hi):
+            break
+        ticks, rem = divmod(ctx.ref['times'][w.target-1] - ctx.ref['times'][w.exit_idx], T)
+        if rem or ticks < 0 or goal['a'] != w.target:
+            break
+        index = w.successor
+        path.append(index)
+    return path
+
+
+def prefix(ctx, index, path):
+    """Only the last window supplies goals. Earlier windows calibrate their own maps."""
+    jobs = []
+    for next_index in path:
+        w = ctx.windows[index]
+        dest = ctx.windows[next_index]
+        delta = ctx.ref['times'][w.target-1] - ctx.ref['times'][w.exit_idx]
+        jobs.append(dict(w.job, nextRoom=dest.job['room'], exitEnd=w.exit_idx+1, entryEnd=w.target,
+                         transitionIGT=delta // T))
+        index = next_index
+    return jobs
 
 
 def valid_player(replay):

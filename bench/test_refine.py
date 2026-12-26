@@ -294,6 +294,118 @@ class RollingTest(unittest.TestCase):
         self.assertTrue(all(p['left'] >= deferred['root']['right'] for p in resumed['parents']))
 
 
+class RoomTreeTest(unittest.TestCase):
+    def setUp(self):
+        def window(room, entry, start, end, target):
+            win = dict(a=start, exitwin=bool(target), taus=list(range(6, end-start)))
+            job = dict(room=room, e=entry, planner=4, wins=[win])
+            return worker.Window(job, list(range(start-1, end)), end-1, target, room, auxiliary=entry > 0)
+        ws = [window('A',0,5,20,25), window('B',25,25,40,45), window('C',45,45,70,None)]
+        ref = trace(80, [[20,'room','B'],[25,'entered','B'],[40,'room','C'],[45,'entered','C']])
+        # A frozen input is still exported but has no IGT cost.
+        ref['times'][20:] = [t-T for t in ref['times'][20:]]
+        args = SimpleNamespace(hi=70, cross_rooms=2, timeout=30, explore_pct=20)
+        self.ctx = worker.Context(['1,L']*80, ref, ws, args, None)
+        continuation.link(ws)
+        self.trial = dict(index=0, tree=[1,2], options=dict(steps=15, seed=3))
+
+    def test_tree_limit_and_editable_targets(self):
+        c = self.ctx
+        for cap, expected in [(0,[]), (1,[1]), (2,[1,2]), (8,[1,2])]:
+            c.args.cross_rooms = cap
+            self.assertEqual(continuation.tree(c, 0), expected)
+        c.args.hi = 45
+        self.assertEqual(continuation.tree(c, 0), [1])
+        c.args.hi = 70
+        c.windows[2].job['wins'][0]['taus'] = []
+        self.assertEqual(continuation.tree(c, 0), [1])
+        c.windows[0].job['wins'][0]['exitwin'] = False
+        self.assertEqual(continuation.tree(c, 0), [])
+
+    def test_one_job_keeps_origin_and_uses_last_room_join(self):
+        calls = []
+        def run(argv, **kwargs):
+            job = json.loads(argv[1].read_text())
+            calls.append(job)
+            self.assertEqual(job['room'], 'C')
+            self.assertEqual([(p['room'],p['nextRoom'],p['exitEnd'],p['entryEnd'],p['transitionIGT'])
+                              for p in job['prefix']], [('A','B',20,25,4),('B','C',40,45,5)])
+            argv[2].write_text(json.dumps(dict(w=0, tau=6, off=.25, lead=1, inputs=['45,R'])))
+            return self.reply(2)
+        with patch.object(worker, 'ctx', self.ctx, create=True), patch.object(worker.subprocess, 'run', run):
+            moves, counts = worker.generate(self.trial)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(moves, [Move(5,51,['1,R']*45,'tree',.25)])
+        self.assertEqual((counts['steps'],counts['tree_steps'],counts['tree_hops']), (15,15,2))
+
+    @staticmethod
+    def reply(hops):
+        row = dict(window=0, planner=4, limit=15, steps=15, beam_steps=11, open_steps=4, tail_steps=2,
+                   timeout=False, tree_hops=hops, tree_reached=hops, tree_crossings=5)
+        return SimpleNamespace(returncode=0, stdout='{"w":0,"good":0}', stderr='[route] '+json.dumps(row))
+
+    def test_single_and_truncated_jobs_keep_single_room_semantics(self):
+        for path in ([], [1,2]):
+            def run(argv, **kwargs):
+                job = json.loads(argv[1].read_text())
+                if 'prefix' in job:
+                    return SimpleNamespace(returncode=0, stdout='{"w":0,"err":4}', stderr='')
+                argv[2].write_text(json.dumps(dict(w=0, tau=6, off=.25, lead=1, inputs=['5,R'])))
+                return self.reply(0)
+            with patch.object(worker, 'ctx', self.ctx, create=True), patch.object(worker.subprocess, 'run', run):
+                moves, counts = worker.generate(dict(self.trial, tree=path))
+            self.assertEqual(moves, [Move(5,11,['1,R']*5,'merge',.25)])
+            self.assertNotIn('tree_trials', counts)
+            self.assertEqual(bool(counts.get('tree_truncated')), bool(path))
+
+    def test_relay_keeps_its_verified_prefix(self):
+        prefix = Move(5,25,['1,L']*19,'cross')
+        branch = dict(dest=1, offset=0, prefix=prefix.record(), player={})
+        def run(argv, **kwargs):
+            job = json.loads(argv[1].read_text())
+            self.assertNotIn('prefix', job)
+            self.assertEqual(job['wins'][0]['continuation']['previous'], 'L')
+            argv[2].write_text(json.dumps(dict(w=0, tau=8, off=.25, lead=1, inputs=['7,R'])))
+            return self.reply(0)
+        with patch.object(worker, 'ctx', self.ctx, create=True), patch.object(worker.subprocess, 'run', run):
+            moves, counts = worker.generate(dict(self.trial, tree=[], branch=branch))
+        self.assertEqual(moves, [Move(5,33,prefix.keys+['1,R']*7,'cross',.25)])
+        self.assertEqual(counts['cross_trials'], 1)
+        self.assertNotIn('tree_trials', counts)
+
+    def test_realized_gain_can_outweigh_late_entry(self):
+        def candidate(entered, gain):
+            p = dict(entry=None, carry=entered, ld=gain, drift=None, distance=0, tree_hops=1)
+            return dict(move=Move(5,51,['1,R']*45,'tree'), phase=p)
+        late = candidate(-1, 2)
+        early = candidate(2, 1)
+        self.assertEqual(worker.rank([early, late]), [late, early])
+        # The legacy relay still guards its previously verified head start.
+        for row in (early, late):
+            del row['phase']['tree_hops']
+        self.assertEqual(worker.rank([late, early]), [early, late])
+
+    def test_only_calibration_can_retry_a_shorter_course(self):
+        def run(argv, **kwargs):
+            job = json.loads(argv[1].read_text())
+            if len(job['prefix']) == 2:
+                return SimpleNamespace(returncode=0, stdout='{"w":0,"err":4}', stderr='')
+            self.assertEqual(job['room'], 'B')
+            argv[2].write_text('')
+            return self.reply(1)
+        with patch.object(worker, 'ctx', self.ctx, create=True), patch.object(worker.subprocess, 'run', run):
+            moves, counts = worker.generate(self.trial)
+        self.assertEqual((moves, counts['tree_hops'], counts['steps'], counts['tree_truncated']), ([],1,15,1))
+        for reply in (self.reply(0), self.reply(2)):
+            if json.loads(reply.stderr[8:])['tree_hops']:
+                reply.stdout = '{"w":0,"err":4}'
+            with patch.object(worker, 'ctx', self.ctx, create=True), \
+                    patch.object(worker.subprocess, 'run', return_value=reply) as run:
+                with self.assertRaises(RuntimeError):
+                    worker.generate(self.trial)
+                run.assert_called_once()
+
+
 class ContinuationTest(unittest.TestCase):
     def setUp(self):
         self.w = worker.Window(dict(e=0,wins=[dict(a=5)]), [], 19, 25, 'original')

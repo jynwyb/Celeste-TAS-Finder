@@ -17,7 +17,10 @@ inline Act mk(int mx, int my, int j, int g, int x = 0, int z = 0) {
 }
 struct Node {
     bool pj = false;
+    uint16_t room = 0;
+    int entered = 0; // Elapsed IGT at entry. S::igt remains local to the current room.
     S s;
+    int elapsed() const { return entered + s.igt; }
 };  // pj 放前面：状态按房间截短存的时候它还在
 inline In dec(Act a, bool pj) {
     In i;
@@ -899,9 +902,12 @@ struct Beam {
             new (b.p + i * full()) Node();
         return (Node *)b.p;
     }
-    void init(size_t w) {
-        for (int i = 0; i < S::nsg; i++)
-            ly.add(offsetof(Node, s) + S::sg[i][0] - (i ? 0 : offsetof(Node, s)), offsetof(Node, s) + S::sg[i][1]);
+    void init(size_t w, const Lay *course = nullptr) {
+        if (course)
+            ly = *course;
+        else
+            for (int i = 0; i < S::nsg; i++)
+                ly.add(i ? offsetof(Node, s) + S::sg[i][0] : 0, offsetof(Node, s) + S::sg[i][1]);
         st = ly.by;
         mem.make((w + 8) * st);
         tmp = mkN(tb, 1);
@@ -969,10 +975,11 @@ struct Result {
         B.ly.pack(q, &n);
         return q;
     }
-    const S &s(const Goal &g) const {
+    const Node &node(const Goal &g) const {
         B.ly.open(B.tmp, g.n);
-        return B.tmp->s;
+        return *B.tmp;
     }
+    const S &s(const Goal &g) const { return node(g).s; }
 };
 inline std::vector<Act> path(const Result &R, uint32_t k, int *root = nullptr) {
     std::vector<Act> p;
@@ -987,10 +994,8 @@ inline std::vector<Act> path(const Result &R, uint32_t k, int *root = nullptr) {
     return p;
 }
 // 动作序列 -> 真实逐帧键（含冻结帧）。prev = 前一帧实际按着的键
-inline Keys toKeys(const World &W, Node n, const std::vector<Act> &p, unsigned prev) {
-    Keys o;
-    LSim m(W);
-    unsigned pm = prev;
+inline void emitKey(const LSim &m, Node &n, Act a, unsigned &pm, Keys &o) {
+    const auto &W = m.W;
     auto str = [](unsigned k) {
         std::string r;
         const char *q = "LRUDJKXYZVG";
@@ -1002,57 +1007,61 @@ inline Keys toKeys(const World &W, Node n, const std::vector<Act> &p, unsigned p
             }
         return r;
     };
-    for (Act a : p) {
-        if (paused(W, n.s)) {
-            o.push_back("!" + W.pzk[n.s.igt + 1]);
-            pm = 0;
-            m.step(n.s, In());
-            n.pj = false;
-            continue;
-        }
-        if (a & 0x8000) {
-            o.push_back("@" + std::to_string(a & 0x7FFF));
-            pm = 0;
-            In i = dec(a, n.pj);
-            m.step(n.s, i);
-            n.pj = false;
-            continue;
-        }
-        In i = dec(a, n.pj);
-        unsigned k = 0;
-        if (i.mx < 0)
-            k |= 1;
-        if (i.mx > 0)
-            k |= 2;
-        if (i.my < 0)
-            k |= 4;
-        if (i.my > 0)
-            k |= 8;
-        if (i.gc)
-            k |= 1 << 10;
-        auto key = [&](bool c, bool pr, int b) {
-            if (!c)
-                return;
-            unsigned x = 1u << b, y = 2u << b;
-            if (pr)
-                k |= (pm & x) ? y : x;
-            else
-                k |= (pm & y) ? y : x;
-        };
-        key(i.jc, i.jp, 4);
-        key(i.xc, i.xp, 6);
-        key(i.zc, i.zp, 8);
-        o.push_back(str(k) + (i.tk ? k ? ",N,T" : "N,T" : ""));
-        pm = k;
-        m.step(n.s, i);
-        n.pj = i.jc;
-        In h = i;
-        h.jp = h.xp = h.zp = false;
-        while (n.s.freeze) {
-            m.step(n.s, h);
-            o.push_back(str(k));
-        }
+    if (paused(W, n.s)) {
+        o.push_back("!" + W.pzk[n.s.igt + 1]);
+        pm = 0;
+        m.step(n.s, In());
+        n.pj = false;
+        return;
     }
+    if (a & 0x8000) {
+        o.push_back("@" + std::to_string(a & 0x7FFF));
+        pm = 0;
+        In i = dec(a, n.pj);
+        m.step(n.s, i);
+        n.pj = false;
+        return;
+    }
+    In i = dec(a, n.pj);
+    unsigned k = 0;
+    if (i.mx < 0)
+        k |= 1;
+    if (i.mx > 0)
+        k |= 2;
+    if (i.my < 0)
+        k |= 4;
+    if (i.my > 0)
+        k |= 8;
+    if (i.gc)
+        k |= 1 << 10;
+    auto key = [&](bool c, bool pr, int b) {
+        if (!c)
+            return;
+        unsigned x = 1u << b, y = 2u << b;
+        if (pr)
+            k |= (pm & x) ? y : x;
+        else
+            k |= (pm & y) ? y : x;
+    };
+    key(i.jc, i.jp, 4);
+    key(i.xc, i.xp, 6);
+    key(i.zc, i.zp, 8);
+    o.push_back(str(k) + (i.tk ? k ? ",N,T" : "N,T" : ""));
+    pm = k;
+    m.step(n.s, i);
+    n.pj = i.jc;
+    In h = i;
+    h.jp = h.xp = h.zp = false;
+    while (n.s.freeze) {
+        m.step(n.s, h);
+        o.push_back(str(k));
+    }
+}
+inline Keys toKeys(const World &W, Node n, const std::vector<Act> &p, unsigned prev) {
+    Keys o;
+    LSim m(W);
+    for (Act a : p)
+        emitKey(m, n, a, prev, o);
     return o;
 }
 // 从房间进入帧 e 装入，按计划在 lite 里走到 cut

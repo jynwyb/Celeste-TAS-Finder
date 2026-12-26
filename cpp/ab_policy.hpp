@@ -47,8 +47,11 @@ template<class Key> vector<int> diversify(vector<int> ids, Key key) {
 Score merit(const JV &r) {
     const auto &p = r["phase"];
     double entry = p["entry"].num();
-    if (p["entry"].isnull() && p.get("carry"))
-        entry = std::min(p["carry"].num(),p["ld"].num());
+    if (p["entry"].isnull() && p.get("carry")) {
+        // A tree can make up time after a slow intermediate crossing.
+        entry = p.get("tree_hops") && !p["ld"].isnull() ? p["ld"].num()
+                                                        : std::min(p["carry"].num(),p["ld"].num());
+    }
     return {double(entry > 0), entry, -abs(p["drift"].num()),
             -min(50., p["distance"].isnull() ? 1000. : p["distance"].num()),
             min(3., p["ld"].num()), -r["off"].num()};

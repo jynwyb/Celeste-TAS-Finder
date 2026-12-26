@@ -1,5 +1,6 @@
 #pragma once
 #include "route_acebeam.hpp"
+#include "route_rooms.hpp"
 #include <cstdio>
 #include <cstdint>
 #include <cmath>
@@ -34,6 +35,7 @@ struct Entry {
     int depth, time;
     float align, h, extra, priority;
     bool fromOpen;
+    uint16_t room;
 };
 inline bool lessPriority(const Entry &a, const Entry &b) {
     return a.priority < b.priority || (a.priority == b.priority && a.serial < b.serial);
@@ -74,15 +76,32 @@ struct Visits {
 // This is a bounded best-first queue, not an admissible shortest path proof.
 // State pool and path ownership are shared with the ordinary Finder output.
 template <class Read>
-void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c, const std::vector<Node> &reference,
+void run_acebeam(Result &R, Course &course, const std::vector<Node> &roots, const Cfg &c,
          int lead, int target, Read F, int window, const uint64_t &continuationSteps, Lineage &lineage) {
     constexpr int mode = 4;
     constexpr double share = .27;
     const float base = float(std::clamp(F("weight", 1.65), .1, 12.));
     const size_t memory = size_t(F("frontierMiB", 192) * 1048576.);
-    AceGuide guide(W, reference, lead, .68, F("seed", 0));
+    struct RoomModel {
+        LSim model;
+        lite::Far far;
+        bool wind;
+        AceGuide guide;
+        RoomModel(const Course::Section &r, int lead, double seed)
+            : model(r.world), wind(beam2::windy(r.world)), guide(r.world, r.track, lead, .68, seed) {
+            far.make(r.world);
+            model.far = &far;
+        }
+    };
+    std::deque<RoomModel> models;
+    course.init();
+    const int last = course.last();
+    for (int i = 0; i <= last; ++i) {
+        course.select(i);
+        models.emplace_back(course.rooms[i], i == last ? lead : 0, F("seed", 0));
+    }
     Beam &b = R.B;
-    b.init(64);
+    b.init(64, &course.layout);
     const size_t slots = std::max<size_t>(512, memory * 3 / 4 / (b.st + sizeof(Entry) + 64));
     const size_t maxWidth = std::max<size_t>(1, std::min<size_t>(c.width, slots / 20));
     const size_t poolLimit = slots / 3, openLimit = slots / 2;
@@ -109,13 +128,9 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
     int depth = 0, stage = 0;
     bool stopped = false;
     float weight = base;
-    LSim model(W);
-    // Refresh conservative obstacle masks once per parent, not per action.
-    lite::Far far;
-    far.make(W);
-    model.far = &far;
-    Counter physics{model, W, 0, uint64_t(F("steps", 2000000))};
-    const bool wind = beam2::windy(W);
+    struct { uint64_t calls, limit; } physics{0, uint64_t(F("steps", 2000000))};
+    uint64_t crossings = 0;
+    int reached = 0;
     std::vector<Entry> wave, next, open, batch;
     std::vector<Act> keys;
     auto scoreOpen = [&](Entry &e) {
@@ -178,7 +193,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             return;
         int deepest = 0;
         for (auto &e : list) {
-            if (!e.depth)
+            if (!e.depth || e.room != last)
                 continue;
             deepest = std::max(deepest, e.depth);
             b.sl.push_back(e.slot);
@@ -186,6 +201,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
         }
         if (b.empty())
             return;
+        course.select(last);
         if (c.see)
             for (uint32_t j = 0; j < b.size(); j++)
                 c.see(j, b[j]);
@@ -196,11 +212,21 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
         b.clear();
     };
     auto makeEntry = [&](const Node &n, uint32_t rec, int d, bool astar) {
+        auto &guide = models[n.room].guide;
+        const auto &room = course.rooms[n.room];
+        if (n.room == last) guide.lead = lead + n.entered - room.start;
         Estimate r = guide(n);
+        if (last) {
+            r.cell = mix(r.cell, n.room);
+            r.align += .25f * (n.entered - room.start);
+            if (n.room != last)
+                r.remaining += course.rooms.back().start + course.rooms.back().track.back().s.igt
+                             - room.start - room.track.back().s.igt;
+        }
         auto k = b.get();
         b.store(k, n);
         depth = std::max(depth, d);
-        return Entry{r.cell, ++serial, k, rec, d, n.s.igt, r.align, r.remaining, 0, 0, astar};
+        return Entry{r.cell, ++serial, k, rec, d, n.elapsed(), r.align, r.remaining, 0, 0, astar, n.room};
     };
 
     // Lay copies entire cache lines, including tail padding. Roots in a
@@ -215,6 +241,9 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
         if (p.time >= target || p.depth >= c.T || stopped || physics.calls >= physics.limit)
             return;
         (astar ? openExpanded : beamExpanded)++;
+        course.select(p.room);
+        auto &model = models[p.room].model;
+        const auto &W = model.W;
         b.load(parent, p.slot);
         if (W.skS || !W.dts.empty())
             model.setDT(parent.s);
@@ -223,7 +252,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             keys.assign(1, beam2::mk(0, 0, 0, 0));
         else {
             const Node *src = &parent;
-            if (wind || parent.s.chs) {
+            if (models[p.room].wind || parent.s.chs) {
                 b.ly.copy(&moved, &parent);
                 beam2::preMove(model, moved.s);
                 src = &moved;
@@ -231,33 +260,41 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             beam2::gen(model, *src, keys, c.op);
             beam2::genMore(model, *src, keys, c.op);
         }
-        const uint64_t before = physics.calls;
+        Counter stepper{model, W, physics.calls, physics.limit};
         for (auto act : keys) {
-            if (physics.calls == physics.limit)
+            if (stepper.calls == stepper.limit)
                 break;
+            course.select(p.room);
             if (c.filt && !c.filt(parent, act))
                 continue;
             b.ly.copy(&child, &parent);
             try {
-                beam2::apply(physics, child, act);
+                beam2::apply(stepper, child, act);
             } catch (const Exhausted &) {
                 break;
             }
             actions++;
-            if (child.s.dead || child.s.igt > target)
+            if (child.s.dead || child.elapsed() > target)
                 continue;
             if (child.s.exit) {
                 beam2::fixExit(child.s);
-                if (c.goal && c.goal(child) > 0 && int(R.goals.size()) < c.maxGoals) {
-                    if (!first)
-                        first = physics.calls;
-                    R.goals.push_back({p.depth, b.bk.pin(p.rec), act, R.keep(child)});
+                if (p.room == last) {
+                    if (c.goal && c.goal(child) > 0 && int(R.goals.size()) < c.maxGoals) {
+                        if (!first)
+                            first = stepper.calls;
+                        R.goals.push_back({p.depth, b.bk.pin(p.rec), act, R.keep(child)});
+                    }
+                    continue;
                 }
-                continue;
+                if (!course.cross(child) || child.elapsed() > target)
+                    continue;
+                ++crossings;
+                reached = std::max(reached, int(child.room));
             }
             // The clock matters for moving entities. Overwriting a colliding
             // slot can cause a re-expansion, never a hash-index-only rejection.
             uint64_t sig = mix(beam2::exact(child), uint32_t(child.s.igt));
+            if (last) sig = mix(sig, (uint64_t(child.room) << 32) | uint32_t(child.entered));
             auto &old = seen[sig & (hashSize - 1)];
             if (old == sig && sig) {
                 duplicates++;
@@ -273,7 +310,8 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             } else
                 enqueue(e);
         }
-        (astar ? openCalls : beamCalls) += physics.calls - before;
+        (astar ? openCalls : beamCalls) += stepper.calls - physics.calls;
+        physics.calls = stepper.calls;
     };
     auto popOpen = [&] {
         std::pop_heap(open.begin(), open.end(), after);
@@ -331,6 +369,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             }
         }
     };
+    course.select(0);
     for (size_t i = 0; i < roots.size(); i++) {
         parent = roots[i];
         wave.push_back(makeEntry(parent, uint32_t(i), 0, false));
@@ -380,6 +419,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
     }
     for (auto &e : open)
         drop(e);
+    course.select(last);
     assert(beamCalls + openCalls == physics.calls);
     fprintf(stderr,
             "[route] {\"window\":%d,\"planner\":%d,\"steps\":%llu,\"limit\":%llu,"
@@ -388,6 +428,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             "\"beam_to_open\":%llu,\"open_to_beam\":%llu,\"reweights\":%llu,\"evicted\":%llu,"
             "\"peak_wave\":%zu,\"peak_open\":%zu,\"peak_slots\":%zu,\"slot_bytes\":%zu,"
             "\"rescues\":%u,\"rescue_seeds\":%u,\"hot_bytes\":%zu,\"tail_reuses\":%llu,\"pool_bytes\":%zu,"
+            "\"tree_hops\":%d,\"tree_reached\":%d,\"tree_crossings\":%llu,"
             "\"depth\":%d,\"goals\":%zu,\"first_exit\":%llu,\"timeout\":%s}\n",
             window, mode, (unsigned long long)physics.calls, (unsigned long long)physics.limit,
             (unsigned long long)beamCalls, (unsigned long long)openCalls, (unsigned long long)continuationSteps,
@@ -395,7 +436,7 @@ void run_acebeam(Result &R, const World &W, const std::vector<Node> &roots, cons
             (unsigned long long)duplicates, (unsigned long long)handoff, (unsigned long long)recovered,
             (unsigned long long)reweighted, (unsigned long long)evicted, peakWave, peakOpen, b.nx, b.st,
             lineage.rescues, lineage.rescueSeeds, b.stride(), (unsigned long long)b.tails.hits,
-            b.nx * b.stride() + b.tails.bytes(), depth,
+            b.nx * b.stride() + b.tails.bytes(), last, reached, (unsigned long long)crossings, depth,
             R.goals.size(), (unsigned long long)first, stopped ? "true" : "false");
 }
 }  // namespace route

@@ -40,6 +40,7 @@ def cli(argv=None):
     p.add_argument('--rounds', type=planners.bounded(int, 1, 10**9), help='本次最多追加多少批')
     p.add_argument('--seed', type=planners.bounded(int, -10**15, 10**15), default=0)
     p.add_argument('--no-resync', action='store_true', help='关闭连续相同输入的等待对齐')
+    p.add_argument('--relay', action='store_true', help='兼容旧版，在原生回放提前进房后另起窗口续搜')
     for name, default, low, high, helptext in [
         ('threads', 4, 1, 128, '并发搜索进程上限'), ('batch', 8, 1, 128, '每批窗口数，允许同窗多种子'),
         ('stride', 45, 1, 500, '参考窗间距 IGT'), ('hor', 150, 8, 600, '单窗目标 IGT 长度'),
@@ -49,7 +50,7 @@ def cli(argv=None):
         ('anchors', 8, 0, 256, '额外接回短测配额'),
         ('radius', 6, 0, 24, '接回点最大输入偏移'), ('repair', 8, 0, 256, '每次试验所有修补共用的短测配额'),
         ('repair-stages', 5, 1, 16, '单条分支允许依次修补的区间数'),
-        ('cross-rooms', 2, 0, 8, '从原生进房状态续搜的最大过房次数，0 关闭'),
+        ('cross-rooms', 2, 0, 8, '同一棵树最多连续过房次数，0 只搜本房'),
         ('explore-pct', 20, 0, 50, '给偏离原稿的候选预留的短测百分比，0 关闭'),
         ('full', 6, 1, 256, '每窗长测配额'), ('lookahead', 420, 16, 2048, '复制原稿的短测前视输入数'),
         ('timeout', 300, 1, 86400, '单窗 fp 超时秒数；超时整批不提交'),
@@ -106,16 +107,22 @@ def windows(z, H, ref, tmp, tag):
     plan = tmp/'original.json'
     plan.write_text(json.dumps(dict(input_format='celeste_ai', inputs=pack(H))))
     mh = rooms(ref)
+    requested = {int(k) for k in z.at.split(',')} if z.at else set()
+    needed = {}
     result = []
     for j in range(len(mh)+1):
         if j and mh[j-1][2] is None:
             continue
         e = mh[j-1][2]+1 if j else 0
         ih = mh[j][0] if j < len(mh) else ref['count']-1
-        left, right = max(z.lo, e), min(z.hi, ih)
+        target = mh[j][2]+1 if j < len(mh) and mh[j][2] is not None else None
+        through = bool(z.cross_rooms and not z.relay and target is not None and target < z.hi)
+        left, right = max(z.lo, e), min(z.hi, ih + int(through))
         if left >= right:
             continue
-        starts = [int(k) for k in z.at.split(',') if left <= int(k) < right] if z.at else []
+        starts = [k for k in requested if left <= k < right]
+        if e in needed and left == e:
+            starts.append(e)
         if z.at and not starts:
             continue
         # Include the left edge of a narrow authorized segment even if it lies
@@ -126,15 +133,19 @@ def windows(z, H, ref, tmp, tag):
                 if ref['times'][a-1]-ref['times'][starts[-1]-1] >= z.stride*T:
                     starts.append(a)
         dest = tmp/f'room-{j}'
-        job, indices = scan.build(z, H, ref, j, left, right, starts, plan, dest, tag)
+        job, indices = scan.build(z, H, ref, j, left, right, starts, plan, dest, tag, through)
         cp = ckpt(z.start, H[:e], str(dest/'base.json')) if e else z.start
-        target = mh[j][2]+1 if j < len(mh) and mh[j][2] is not None else None
         for w, idx in zip(job['wins'], indices, strict=True):
             # An out-of-scope merge must not occupy one of fp's export slots.
             w['taus'] = [t for t in w['taus'] if idx[t] < z.hi]
-            result.append(worker.Window(dict(job, wins=[w]), idx, ih, target, cp))
+            auxiliary = bool(requested and w['a'] not in requested)
+            result.append(worker.Window(dict(job, wins=[w]), idx, ih, target, cp, auxiliary=auxiliary))
+            if requested and through and w['exitwin']:
+                hops = needed[e] if auxiliary else z.cross_rooms
+                if hops:
+                    needed[target] = max(needed.get(target, 0), hops-1)
     if not result:
-        raise ValueError('范围内无可用窗口；检查起点、过渡段或 --at（至少需约 8 个计时帧）')
+        raise ValueError('范围内无可用窗口，请检查起点、过渡段或 --at')
     continuation.link(result)
     return result
 
@@ -186,8 +197,9 @@ def publish(ctx, state):
     private = ('parents', 'waiting', 'recent_repairs', 'crossings')
     summary = {k:v for k,v in state.items() if k not in private}
     summary['waiting_sizes'] = list(map(len, state['waiting']))
+    summary['auxiliary'] = [i for i, w in enumerate(ctx.windows) if w.auxiliary]
     names = ('seed','batch','steps','max_steps','short','timing','anchors','repair','full',
-             'repair_stages','cross_rooms','explore_pct','no_resync')
+             'repair_stages','cross_rooms','relay','explore_pct','no_resync')
     summary['settings'] = {k:vars(ctx.args)[k] for k in names if k in vars(ctx.args)}
     summary.update(algorithm='ab', gain=best['gain'] if best else 0,
                    old_clock=ctx.ref['time']/T,
@@ -228,15 +240,19 @@ def proposals(moves, quota, percent, accept):
 
 def batch(ctx, db, pool, state):
     z = ctx.args
-    active = [i for i, stat in enumerate(state['stats']) if not stat.get('mismatch')]
+    active = [i for i, stat in enumerate(state['stats'])
+              if not stat.get('mismatch') and not ctx.windows[i].auxiliary]
     if not active:
         raise RuntimeError('所有窗口模型不合，请更换起点或检查模型')
     trials = portfolio.choose([state['stats'][i] for i in active], z.batch, z.seed, z.steps, z.max_steps)
     for t in trials:
         t['index'] = active[t['index']]
         if z.cross_rooms:
-            roots = state['crossings'].get(str(t['index']), [])
-            continuation.schedule(t, roots, state['stats'])
+            if z.relay:
+                roots = state['crossings'].get(str(t['index']), [])
+                continuation.schedule(t, roots, state['stats'])
+            elif path := continuation.tree(ctx, t['index']):
+                t['tree'] = path
     generated = list(pool.map(worker.generate, trials))
     tasks = []
     # Single writer, exact input dedup, deterministic ownership even with races.
@@ -247,7 +263,9 @@ def batch(ctx, db, pool, state):
         return key != original and db.execute('INSERT OR IGNORE INTO seen VALUES(?)', (key,)).rowcount
 
     with db:
-        for t, (moves, _) in zip(trials, generated, strict=True):
+        for t, (moves, metrics) in zip(trials, generated, strict=True):
+            if 'tree' in t:
+                t['tree'] = t['tree'][:metrics.get('tree_hops', 0)]
             selected = proposals(moves, z.short, z.explore_pct, accept)
             if z.timing:
                 selected.extend(proposals(worker.timing_moves(ctx, t), z.timing, 0, accept))
@@ -322,7 +340,7 @@ def main():
             state = restore(db, key, ws)
             verify_saved(ctx, state)
             publish(ctx, state)
-            print(f"{z.ch} [{z.lo},{z.hi}) | 原稿 {ref['time']/T:g} | {len(ws)} 窗 | "
+            print(f"{z.ch} [{z.lo},{z.hi}) | 原稿 {ref['time']/T:g} | {sum(not w.auxiliary for w in ws)} 窗 | "
                   f"已完成 {state['rounds']} 批 | {min(z.threads,z.batch)} 进程", flush=True)
             deadline = time.monotonic() + z.min*60
             stop = [False]
@@ -335,7 +353,7 @@ def main():
                     if stop[0] or time.monotonic() >= deadline:
                         break
                     batch(ctx, db, pool, state)
-                    if all(s.get('mismatch') for s in state['stats']):
+                    if all(w.auxiliary or s.get('mismatch') for w, s in zip(ws, state['stats'])):
                         print('所有窗口 Lite 均不合，仅有原生探针结果；停止重复投放，请更换起点或检查模型。', flush=True)
                         break
 

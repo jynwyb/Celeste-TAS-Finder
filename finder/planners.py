@@ -35,6 +35,8 @@ def checked(stats, job, index):
     mode = window.get('planner', job.get('planner', 0))
     if stats.get('planner', 0) != mode or (mode and stats['limit'] != window.get('steps', job.get('steps', 2000000))):
         raise RuntimeError('fp 未执行指定搜索器或预算，请重新编译并检查 FPBIN')
+    if job.get('prefix') and stats.get('tree_hops') != len(job['prefix']):
+        raise RuntimeError('fp 未执行指定的连续跨房搜索，请重新编译并检查 FPBIN')
     return stats
 
 

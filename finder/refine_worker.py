@@ -1,4 +1,4 @@
-"""Single-window CPU search and bounded native confirmation for refine.py."""
+"""Budgeted AB search and native confirmation for refine.py."""
 import json
 import subprocess
 import tempfile
@@ -20,6 +20,7 @@ class Window:
     target: int | None  # reference next entered boundary
     checkpoint: str
     successor: int | None = None
+    auxiliary: bool = False
 
 
 @dataclass
@@ -53,24 +54,42 @@ def timing_moves(context, trial):
 
 
 def generate(trial):
+    path = trial.get('tree', [])
+    for hops in range(len(path), -1, -1):
+        result = _generate(trial, path[:hops])
+        if result is not None:
+            if hops < len(path):
+                result[1]['tree_truncated'] = 1
+            return result
+    raise RuntimeError('missing search result')
+
+
+def _generate(trial, path):
     branch = trial.get('branch')
-    window = ctx.windows[branch['dest'] if branch else trial['index']]
+    start = ctx.windows[trial['index']]
+    target = branch['dest'] if branch else trial['index']
+    window = ctx.windows[path[-1] if path else target]
     opts = trial['options']
     job = dict(window.job, **opts)
     job['wins'] = [dict(job['wins'][0], **opts)]
     if ctx.args.explore_pct:
         job['wins'][0]['probes'] = 1
     prefix = continuation.start(job, branch) if branch else None
+    if path:
+        job['prefix'] = continuation.prefix(ctx, trial['index'], path)
     with tempfile.TemporaryDirectory(prefix='ab-window-') as d:
-        path, sol = Path(d)/'job.json', Path(d)/'routes.jsonl'
-        path.write_text(json.dumps(job))
-        p = subprocess.run([FP, path, sol], cwd=ROOT, text=True, capture_output=True, timeout=ctx.args.timeout)
+        jobfile, sol = Path(d)/'job.json', Path(d)/'routes.jsonl'
+        jobfile.write_text(json.dumps(job))
+        p = subprocess.run([FP, jobfile, sol], cwd=ROOT, text=True, capture_output=True, timeout=ctx.args.timeout)
         if p.returncode:
             raise RuntimeError(f'fp exit {p.returncode}: {p.stderr[-600:]}')
         summaries = [json.loads(x) for x in p.stdout.splitlines() if x.startswith('{')]
         if len(summaries) != 1 or summaries[0].get('w') != 0:
             raise RuntimeError('missing fp window result')
         if 'err' in summaries[0]:
+            # A shorter course is safe only if no search has started yet.
+            if path and (summaries[0]['err'] == 4 or '模型不合' in p.stderr) and not planners.metrics(p.stderr):
+                return None
             if branch and ('模型不合' in p.stderr or 'continuation outside calibrated prefix' in p.stderr):
                 return [], dict(cross_mismatch=1, cross_trials=1, steps=0, raw=0)
             if '模型不合' in p.stderr:
@@ -81,7 +100,7 @@ def generate(trial):
             raise TimeoutError('fp window timed out; reduce --max-steps or increase --timeout')
         raw = [json.loads(line) for line in sol.read_text().splitlines()]
     groups = []
-    a = job['wins'][0]['a']
+    a = (start.job if path else job)['wins'][0]['a']
     for row in raw:
         if row['w'] != 0:
             raise ValueError('unexpected fp window')
@@ -98,10 +117,15 @@ def generate(trial):
                     continue
                 move = Move(prefix.a, move.b, prefix.keys + move.keys,
                             'cross_probe' if row.get('probe') else 'cross', move.off)
+            if path:
+                move = Move(a, move.b, move.keys, 'tree_probe' if row.get('probe') else 'tree', move.off)
             groups.append((move, row['lead']))
     moves = planners.order('exports', [m for m, _ in groups],
         [dict(kind=m.kind, b=m.b, lead=lead, off=m.off) for m, lead in groups])
     metrics = dict(raw=len(raw), steps=m['steps'], tail_steps=m['tail_steps'], partial=int(bool(summaries[0]['good'])))
+    if path:
+        metrics.update(tree_trials=1, tree_steps=m['steps'], tree_exports=len(moves),
+                       tree_hops=m['tree_hops'], tree_reached=m['tree_reached'], tree_crossings=m['tree_crossings'])
     if branch:
         metrics.update(cross_trials=1, cross_steps=m['steps'], cross_exports=len(moves))
     return moves, metrics
@@ -226,8 +250,10 @@ def evaluate(task):
     seed = trial['options']['seed']
     branch = trial.get('branch')
     search_window = ctx.windows[branch['dest']] if branch else w
+    if trial.get('tree'):
+        search_window = ctx.windows[trial['tree'][-1]]
     hops = branch['hops'] if branch else 0
-    can_cross = search_window.successor is not None and hops < args.cross_rooms
+    can_cross = search_window.successor is not None and args.relay and hops < args.cross_rooms
     crossings = []
     counts = Counter()
     attempted = {identity(H)}
@@ -249,7 +275,7 @@ def evaluate(task):
         for m in batch:
             # Aim past the actual transition with a little slack for late entries.
             end = min(len(H), len(ref['times']), m.b + args.lookahead)
-            target = search_window.target if m.kind.startswith('cross') else w.target
+            target = search_window.target if m.kind.startswith(('cross', 'tree')) else w.target
             if target is not None and target > m.b:
                 age = (12, 0, 6, 1)[trial['visit']%4] if sample else 12
                 end = min(end, target + age)
@@ -263,20 +289,24 @@ def evaluate(task):
         items = []
         replies = replay(sim, sequences, counts, stage, trace=True, player=sample or any(points))
         for i, (m, x) in enumerate(zip(batch, replies, strict=True)):
-            start = search_window.job['e'] if m.kind.startswith('cross') else None
+            start = search_window.job['e'] if m.kind.startswith(('cross', 'tree')) else None
             if roots is not None:
                 start = roots[i]['phase'].get('continued_from')
-            if stage=='anchor' and branch and m.b > search_window.job['e']:
+            if stage=='anchor' and (branch or trial.get('tree')) and m.b > search_window.job['e']:
                 start = search_window.job['e']
             p = phase(ref, x, e, m, start)
             if start is not None:
                 p['continued_from'] = start
+                depth = roots[i]['phase'].get('tree_hops') if roots is not None else len(trial.get('tree', []))
+                if depth:
+                    p['tree_hops'] = depth
             item = dict(move=m, phase=p, count=x['count'], live=live(x),
                         finish=(ref['time']-ge-x['time'])/T if x.get('terminal') and live(x) else None)
             if stage == 'short':
                 item['trace'] = x
-                counts['alive'] += p['entry'] is not None
-                counts['early'] += p['entry'] is not None and p['entry'] > 0
+                entry = p.get('carry') if p.get('tree_hops') and p['entry'] is None else p['entry']
+                counts['alive'] += entry is not None
+                counts['early'] += entry is not None and entry > 0
             item['log'] = dict(kind=m.kind, a=m.a, b=m.b, shift=m.shift, stage=stage,
                                stop=x['stop'], **p)
             if x['stop'] == 'death':
@@ -288,6 +318,9 @@ def evaluate(task):
                     counts['cross_samples'] += 1
             if m.kind.endswith('probe'):
                 counts['probe_short'] += 1
+            if m.kind.startswith('tree'):
+                counts['tree_short'] += 1
+                counts['tree_entered'] += p.get('carry') is not None
             if m.kind.startswith('cross'):
                 counts['cross_short'] += 1
                 item['log']['hops'] = hops
